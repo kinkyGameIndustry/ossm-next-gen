@@ -52,6 +52,9 @@ TRACKING_CHOICES = {"rforce": ("softer", "same", "build"), "after": ("shorter", 
 TRACKING_ALIASES = {"speed": "rspeed", "stall": "detect"}
 # When Torque started playing, for the simulated resistance (see `resistance`)
 TORQUE = {"since": None}
+# Safety limits (ossm::safety), fractions of the machine's maxima
+LIMITS = {"speed": 1.0, "depth": 1.0, "stroke": 1.0, "acceleration": 1.0}
+LIMITS_MIN = {"speed": 0.05, "depth": 0.1, "stroke": 0.05, "acceleration": 0.05}
 STATE = {"engine": "playing", "pattern": 0, "depth": 0.8, "stroke": 0.6, "speed": 0.4, "sensation": 0.0}
 # Unlocks control, like the code the machine makes at first start (`--code`)
 CONTROL_CODE = "123456"
@@ -132,8 +135,29 @@ def handle_message(text: str, session: dict) -> list:
         CONTROLLER = session["id"]
         print("client in control")
         return [{"type": "auth", "ok": True}]
+    # Anyone with the access key can stop the machine
+    if kind == "stop":
+        stop_machine()
+        return []
     if CONTROLLER != session["id"]:
         return [{"type": "error", "message": "not in control"}]
+    if kind == "release":
+        CONTROLLER = None
+        print("client released control")
+        return [{"type": "control", "state": "released"}]
+    if kind == "limits":
+        keys = [k for k in LIMITS if k in m]
+        if not keys or not all(isinstance(m[k], (int, float)) and 0 <= m[k] <= 1 for k in keys):
+            return [{"type": "error", "message": "unknown message"}]
+        new = {**LIMITS, **{k: float(m[k]) for k in keys}}
+        if any(new[k] < LIMITS_MIN[k] for k in new):
+            return [{"type": "limits", "ok": False, "reason": "invalid"}]
+        if any(new[k] > LIMITS[k] for k in new) and STATE["engine"] in ("playing", "homing", "manual"):
+            return [{"type": "limits", "ok": False, "reason": "moving"}]
+        LIMITS.update(new)
+        for key in ("speed", "depth", "stroke"):
+            STATE[key] = min(STATE[key], LIMITS[key])
+        return [{"type": "limits", "ok": True}]
     if kind == "tracking":
         update = tracking_update(m)
         if update:
@@ -159,12 +183,10 @@ def handle_message(text: str, session: dict) -> list:
         STATE["engine"] = "paused"
     elif kind == "resume":
         STATE["engine"] = "playing"
-    elif kind == "stop":
-        stop_machine()
     elif kind == "set":
         for key, low in (("speed", 0), ("depth", 0), ("stroke", 0), ("sensation", -1)):
             if isinstance(m.get(key), (int, float)):
-                STATE[key] = min(1.0, max(low, float(m[key])))
+                STATE[key] = min(LIMITS.get(key, 1.0), max(low, float(m[key])))
     else:
         return [{"type": "error", "message": "unknown message"}]
     return []
@@ -327,6 +349,7 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
     closer = asyncio.ensure_future(read_messages())
     tick = 0
     last_status = None
+    last_limits = None
     try:
         while not closer.done():
             update_homing()
@@ -339,6 +362,9 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 if key != last_status or tick % RATE_HZ == 0:
                     send(current)
                     last_status = key
+            if LIMITS != last_limits:
+                send({"type": "limits", **LIMITS})
+                last_limits = dict(LIMITS)
             if tick % (RATE_HZ // 4) == 0:
                 # Like the firmware: no pattern while the engine is idle
                 active = STATE["engine"] in ("playing", "paused", "homing")

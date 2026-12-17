@@ -88,6 +88,8 @@ body:has(.light){background:#f6f6fb}
 .device{--accent:var(--purple);--dim:var(--quiet);--grid:var(--line);--fg:var(--ink);--vel:#4db8cb;--acc:#e9a23c}
 #ctrlBtn,.actions button:only-child,.actions #toggle:last-of-type{grid-column:1/-1}
 .actions:has(#stop[hidden]) #toggle{grid-column:1/-1}
+/* Without control, Stop sits next to Unlock while the machine runs */
+.actions:has(#stop:not([hidden])) #ctrlBtn{grid-column:auto}
 .status{margin-left:auto;font-size:12px}
 .status.on,.good{color:var(--green)}.warn,.off{color:var(--red)}
 .stats{display:grid;grid-template-columns:1fr minmax(0,1.4fr);font-size:13px;gap:12px 8px}
@@ -284,6 +286,7 @@ progress{width:100%;accent-color:var(--purple)}
   <button id="access" class="secondary">Pair OSSM</button>
   <button id="forget" class="secondary" hidden>Forget pairing</button>
   <button id="reset" class="secondary">Reset preview</button>
+  <button class="secondary" data-panel="safety" id="safetyOption" hidden>Safety limits</button>
   <h3>Pattern</h3><p id="patternDesc"></p>
   <button class="secondary" data-panel="resistance" id="resistanceOption" hidden>Torque · Resistance</button>
   <button class="secondary" data-panel="graphs">Motion graph</button>
@@ -308,6 +311,13 @@ progress{width:100%;accent-color:var(--purple)}
   <p>At a lower motor output, Torque also limits speed and acceleration. If the way back is blocked too, the motor stops. Check the motion before you start again.</p>
   <p id="trackingMessage" role="status"></p>
   <button class="primary" id="advDone">Done</button>
+ </div>
+ <div class="inside" id="safetyPanel" hidden>
+  <p>The most this machine may do, for every app and remote. The limits stay after a restart.</p>
+  <div id="safetyFaders"></div>
+  <p>Lowering a limit applies right away. To raise one, stop the machine first.</p>
+  <p id="safetyMessage" role="status"></p>
+  <button class="primary" id="safetySave">Save limits</button>
  </div>
  <form class="inside" id="accessPanel" hidden autocomplete="off">
   <p id="accessNote"></p>

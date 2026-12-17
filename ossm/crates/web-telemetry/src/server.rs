@@ -856,12 +856,39 @@ async fn handle_message(
                 }
             }
         }
+        // Anyone with the access key can stop the machine, also without
+        // control: a second phone, or the viewer before it is unlocked
+        Command::Stop => {
+            if !session.controlling.get() {
+                info!("Client {} stopped the machine without control", session.id);
+            }
+            if let Err(reason) = forward_command(remote, Command::Stop).await {
+                warn!("Stop rejected: {:?}", reason);
+                reply(replies, r#"{"type":"error","message":"command rejected"}"#);
+            }
+        }
         // Moves keep coming at up to 20/s from a client that just lost control:
         // answering each filled the reply queue
         Command::Move(_) if !session.controlling.get() => {}
         _ if !session.controlling.get() => {
             reply(replies, r#"{"type":"error","message":"not in control"}"#);
         }
+        // The machine goes on as it is: only going quiet or disconnecting
+        // pauses it
+        Command::Release => {
+            session.controlling.set(false);
+            control::release(session.id);
+            info!("Client {} released control", session.id);
+            reply_surely(replies, r#"{"type":"control","state":"released"}"#).await;
+        }
+        Command::Limits(update) => match crate::limits::change(update, motion, remote) {
+            Ok(()) => reply_surely(replies, r#"{"type":"limits","ok":true}"#).await,
+            Err(reason) => {
+                let mut text: Reply = String::new();
+                let _ = write!(text, r#"{{"type":"limits","ok":false,"reason":"{}"}}"#, reason);
+                reply_surely(replies, &text).await;
+            }
+        },
         // Applies live: the motion controller reads the settings every update
         Command::Tracking(update) => {
             let response = if ossm::tracking::configure(update.apply(ossm::tracking::settings())) {
@@ -968,6 +995,7 @@ async fn write_loop(
     let mut ticks_since_status = u64::MAX;
     let mut last_state: Option<(EnginePhase, PatternState, ossm::tracking::Settings, ossm::tracking::Status)> = None;
     let mut last_status: Option<json::StatusKey> = None;
+    let mut last_limits: Option<ossm::safety::SafetyLimits> = None;
     let mut message: Message = String::new();
     let mut buf = [0u8; MAX_MESSAGE + TAG_LENGTH];
 
@@ -1016,6 +1044,14 @@ async fn write_loop(
                         Some(_) => "other",
                     },
                 };
+                // Sent once on connect, then when they change
+                let limits = ossm::safety::limits();
+                if last_limits != Some(limits) {
+                    json::limits(&limits, &mut message);
+                    send_text(writer, send, &mut buf, &message).await?;
+                    last_limits = Some(limits);
+                }
+
                 ticks_since_status = ticks_since_status.saturating_add(1);
                 if last_status != Some(status.key()) || ticks_since_status >= resend_every {
                     json::status(&status, &mut message);

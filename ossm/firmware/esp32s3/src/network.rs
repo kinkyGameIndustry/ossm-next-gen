@@ -193,6 +193,7 @@ pub fn start(
         control_code: Some(code),
         random: fill_random,
         change_code: if fixed_control_code().is_some() { None } else { Some(change_code) },
+        save_limits: Some(save_limits),
     };
     web_telemetry::start(spawner, stack, motion, remote, info, HOSTNAME, security);
 }
@@ -657,6 +658,13 @@ fn change_code(code: &web_telemetry::ControlCode) -> Result<(), &'static str> {
     }
     info!("Control code changed by the controlling client");
     Ok(())
+}
+
+/// Stores safety limits the controlling client set (`web_telemetry`'s
+/// `limits` message). Only called while the machine stands still.
+fn save_limits(limits: &ossm::safety::SafetyLimits) -> Result<(), &'static str> {
+    let mut store = critical_section::with(|cs| CODE_STORE.borrow(cs).get()).ok_or("store_failed")?;
+    if store.save_limits(limits) { Ok(()) } else { Err("store_failed") }
 }
 
 /// A fixed control code from `OSSM_CONTROL_CODE` (6 digits) at build time,

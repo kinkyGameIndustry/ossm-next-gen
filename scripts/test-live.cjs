@@ -283,6 +283,76 @@ async function desktop(browser) {
   console.log("Desktop layout of the resistance card passed");
 }
 
+async function safety(browser) {
+  const open = async (hash) => {
+    const page = await browser.newPage({viewport:{width:360,height:640},hasTouch:true,isMobile:true});
+    page.setDefaultTimeout(5000);
+    page.errors = [];
+    page.on("pageerror", e => { page.errors.push(e); console.error(e); });
+    const bundle = process.argv[2] !== "--fixed-code" && process.argv[2];
+    if (bundle) await page.route(url, route => route.fulfill({path:resolve(bundle),contentType:"text/html"}));
+    await page.goto(url+hash);
+    return page;
+  };
+  const slide = (page, id, value) => page.locator("#"+id).evaluate((el,v)=>{
+    el.value=v; el.dispatchEvent(new Event("input"));
+  },value);
+  const owner = await open("#key="+key+"&code=234567");
+  await owner.waitForSelector("#stop:visible");
+  await owner.locator("#options").tap();
+  await owner.locator("#safetyOption").tap();
+  await owner.waitForSelector("#safetyPanel:visible");
+  assert.equal(await owner.textContent("#heading"),"Safety limits");
+  assert.equal(await owner.textContent("#l_depthVal"),"100%");
+  assert(await owner.isDisabled("#safetySave"));
+  // Lowering works while the machine runs
+  await owner.locator("#sheet").evaluate(el=>el.close());
+  await owner.locator("#toggle").tap();
+  await owner.waitForSelector("#state:text('Moving')");
+  await owner.locator("#options").tap();
+  await owner.locator("#safetyOption").tap();
+  await slide(owner,"l_depth",60);
+  await slide(owner,"l_speed",50);
+  assert.equal(await owner.textContent("#l_depthVal"),"60%");
+  await owner.locator("#safetySave").tap();
+  await owner.waitForSelector("#safetyMessage:text('Saved')");
+  // Raising does not, until it stops
+  await slide(owner,"l_depth",80);
+  await owner.locator("#safetySave").tap();
+  await owner.waitForSelector("#safetyMessage:text('Stop the machine')");
+  await owner.locator("#close").tap();
+  assert.equal(await owner.getAttribute("#depth","max"),"60");
+  assert.equal(await owner.getAttribute("#speed","max"),"50");
+  assert.match(await owner.textContent("#depthVal"),/max. 60%/);
+  assert(Number(await owner.inputValue("#depth")) <= 60);
+  // A second phone without the PIN can stop it
+  const viewer = await open("#key="+key);
+  await viewer.waitForSelector("#conn.on");
+  await viewer.waitForSelector("#stop:visible");
+  assert(await viewer.isHidden("#toggle"));
+  await viewer.locator("#stop").tap();
+  await owner.waitForSelector("#state:text('Stopped')");
+  await viewer.waitForSelector("#stop",{state:"hidden"});
+  assert.deepEqual(viewer.errors,[]);
+  await viewer.close();
+  // Stopped: raising works, back to no limits for the other tests
+  await owner.locator("#options").tap();
+  await owner.locator("#safetyOption").tap();
+  for (const k of ["speed","depth","stroke","acceleration"]) await slide(owner,"l_"+k,100);
+  await owner.locator("#safetySave").tap();
+  await owner.waitForSelector("#safetyMessage:text('Saved')");
+  await owner.locator("#close").tap();
+  assert.equal(await owner.getAttribute("#depth","max"),"100");
+  if (process.env.SHOTS) {
+    await owner.locator("#options").tap();
+    await owner.locator("#safetyOption").tap();
+    await owner.screenshot({path: resolve(process.env.SHOTS, "safety-360.png")});
+  }
+  assert.deepEqual(owner.errors,[]);
+  await owner.close();
+  console.log("Safety limits, stop without control passed");
+}
+
 async function setup(browser) {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
@@ -334,6 +404,7 @@ async function setup(browser) {
     browser = await chromium.launch();
     await live(browser, fixed);
     if (!fixed) await desktop(browser);
+    if (!fixed) await safety(browser);
     if (!fixed) await setup(browser);
   } finally { mock.kill(); await browser?.close(); }
 })().catch(err=>{console.error(err); process.exitCode=1;});

@@ -118,6 +118,11 @@ pub enum Command<'a> {
     /// Announce a firmware image (see [`crate::update`]): its size in bytes
     /// and its SHA-256
     Update { size: u32, sha256: [u8; 32] },
+    /// Give up control, leaving the machine as it is
+    Release,
+    /// Safety limits, any of: speed, depth, stroke, acceleration (fractions
+    /// of the machine's maxima, see [`ossm::safety`])
+    Limits(ossm::safety::Update),
 }
 
 /// Parse a message like `{"type":"play","pattern":3}`. Only flat objects with
@@ -136,6 +141,8 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
         "pause" => Some(Command::Pause),
         "resume" => Some(Command::Resume),
         "stop" => Some(Command::Stop),
+        "release" => Some(Command::Release),
+        "limits" => limits_update(text).map(Command::Limits),
         "tracking" => tracking_update(text).map(Command::Tracking),
         "update" => {
             let size = number_field(text, "size")?;
@@ -160,6 +167,26 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
         }
         _ => None,
     }
+}
+
+/// The safety limits in a `limits` message: at least one, each a number
+/// from 0 to 1. Whether they are within the minimums is checked when they
+/// are applied (see [`ossm::safety::SafetyLimits::valid`]).
+fn limits_update(text: &str) -> Option<ossm::safety::Update> {
+    let field = |name| -> Result<Option<f32>, ()> {
+        if raw_field(text, name).is_none() {
+            return Ok(None);
+        }
+        let value = number_field(text, name).ok_or(())?;
+        if (0.0..=1.0).contains(&value) { Ok(Some(value as f32)) } else { Err(()) }
+    };
+    let update = ossm::safety::Update {
+        speed: field("speed").ok()?,
+        depth: field("depth").ok()?,
+        stroke: field("stroke").ok()?,
+        acceleration: field("acceleration").ok()?,
+    };
+    (!update.is_empty()).then_some(update)
 }
 
 /// The Torque settings in a `tracking` message. Each field is optional, but
@@ -314,6 +341,7 @@ mod tests {
         assert_eq!(parse(r#"{"type":"ping"}"#), Some(Command::Ping));
         assert_eq!(parse(r#"{ "type" : "play" , "pattern" : 7 }"#), Some(Command::Play(7)));
         assert_eq!(parse(r#"{"type":"stop"}"#), Some(Command::Stop));
+        assert_eq!(parse(r#"{"type":"release"}"#), Some(Command::Release));
         assert_eq!(parse(r#"{"type":"move","position":0.25}"#), Some(Command::Move(0.25)));
         assert_eq!(parse(r#"{"type":"move","position":1}"#), Some(Command::Move(1.0)));
         assert_eq!(parse(r#"{"type":"code","code":"271828"}"#), Some(Command::SetCode("271828")));
@@ -376,5 +404,32 @@ mod tests {
         release(0);
         assert!(take(1));
         release(1);
+    }
+
+    #[test]
+    fn parses_safety_limits() {
+        use ossm::safety::Update;
+        assert_eq!(
+            parse(r#"{"type":"limits","speed":0.5,"depth":0.75,"stroke":0.25,"acceleration":1}"#),
+            Some(Command::Limits(Update {
+                speed: Some(0.5),
+                depth: Some(0.75),
+                stroke: Some(0.25),
+                acceleration: Some(1.0),
+            }))
+        );
+        assert_eq!(
+            parse(r#"{"type":"limits","depth":0.8}"#),
+            Some(Command::Limits(Update { depth: Some(0.8), ..Update::default() }))
+        );
+        for bad in [
+            r#"{"type":"limits"}"#,
+            r#"{"type":"limits","speed":1.5}"#,
+            r#"{"type":"limits","depth":-0.1}"#,
+            r#"{"type":"limits","stroke":"half"}"#,
+            r#"{"type":"limits","speed":0.5,"acceleration":2}"#,
+        ] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
     }
 }

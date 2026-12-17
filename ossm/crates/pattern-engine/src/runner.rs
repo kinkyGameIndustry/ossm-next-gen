@@ -481,6 +481,7 @@ async fn follow_manual_target<const N: usize>(
 /// Keeps a manual target in the range patterns move in: from `depth - stroke`
 /// (shallowest) to `depth` (deepest).
 fn within_stroke(state: &PatternState, position: f64) -> f64 {
+    let state = state.limited();
     let depth = state.depth.clamp(0.0, 1.0);
     let stroke = state.stroke.clamp(0.0, depth);
     position.clamp(depth - stroke, depth)

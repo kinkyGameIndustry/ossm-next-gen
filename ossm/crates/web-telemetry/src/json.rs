@@ -189,6 +189,16 @@ pub fn status<const N: usize>(status: &Status, out: &mut heapless::String<N>) {
     }
 }
 
+/// The safety limits in force, fractions of the machine's maxima
+pub fn limits<const N: usize>(limits: &ossm::safety::SafetyLimits, out: &mut heapless::String<N>) {
+    out.clear();
+    let _ = write!(
+        out,
+        r#"{{"type":"limits","speed":{:.3},"depth":{:.3},"stroke":{:.3},"acceleration":{:.3}}}"#,
+        limits.speed, limits.depth, limits.stroke, limits.acceleration,
+    );
+}
+
 pub fn state<const N: usize>(phase: EnginePhase, state: &PatternState, out: &mut heapless::String<N>) {
     out.clear();
     let (engine, pattern) = match phase {

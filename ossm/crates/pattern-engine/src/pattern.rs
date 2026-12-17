@@ -173,6 +173,8 @@ fn compute_command(
     jerk_factor: f64,
     torque: Option<f64>,
 ) -> MotionCommand {
+    // Limits lowered after the state was set apply too
+    let state = &state.limited();
     let stroke = state.stroke.clamp(0.0, state.depth.clamp(0.0,1.0));
     let shallow = (state.depth - stroke).clamp(0.0,1.0);
     let position = shallow + fraction * stroke;

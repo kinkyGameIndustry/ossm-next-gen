@@ -1,7 +1,7 @@
-//! Persists the WiFi settings a remote sent, the WebSocket access key and
-//! the control code (`websocket` feature).
+//! Persists the WiFi settings a remote sent, the WebSocket access key, the
+//! control code and the safety limits (`websocket` feature).
 //!
-//! Two records in the last sector of the `nvs` partition. Nothing else uses
+//! Records in the last sector of the `nvs` partition. Nothing else uses
 //! that partition in this firmware.
 
 use ble_remote::provisioning::{MAX_PASSWORD_LENGTH, MAX_SSID_LENGTH, WifiMode};
@@ -36,6 +36,13 @@ const CODE_MAGIC: [u8; 4] = *b"OSCC";
 const CODE_RECORD_OFFSET: u32 = 1024;
 const CODE_CRC_OFFSET: usize = 5 + 6;
 const CODE_RECORD_SIZE: usize = CODE_CRC_OFFSET + 4;
+
+/// The safety limits record: magic, version, 4 little-endian f32 (speed,
+/// depth, stroke, acceleration), crc
+const LIMITS_MAGIC: [u8; 4] = *b"OSLM";
+const LIMITS_RECORD_OFFSET: u32 = 1536;
+const LIMITS_CRC_OFFSET: usize = 5 + 16;
+const LIMITS_RECORD_SIZE: usize = LIMITS_CRC_OFFSET + 4;
 
 #[derive(Clone, Copy)]
 pub struct WifiStore {
@@ -108,6 +115,58 @@ impl WifiStore {
         }
         let code: [u8; 6] = record[5..CODE_CRC_OFFSET].try_into().ok()?;
         code.iter().all(u8::is_ascii_digit).then_some(code)
+    }
+
+    /// The stored safety limits, if any and valid. Same restriction as [`new`](Self::new).
+    pub fn load_limits(&mut self) -> Option<ossm::safety::SafetyLimits> {
+        let mut record = [0u8; LIMITS_RECORD_SIZE];
+        crate::flash::with(|flash| flash.read(self.offset + LIMITS_RECORD_OFFSET, &mut record))?.ok()?;
+        if record[..4] != LIMITS_MAGIC || record[4] != VERSION {
+            return None;
+        }
+        let crc = u32::from_le_bytes(record[LIMITS_CRC_OFFSET..].try_into().ok()?);
+        if crc != CRC.checksum(&record[..LIMITS_CRC_OFFSET]) {
+            warn!("Stored safety limits are corrupt");
+            return None;
+        }
+        let value = |i: usize| -> Option<f32> {
+            Some(f32::from_le_bytes(record[5 + 4 * i..9 + 4 * i].try_into().ok()?))
+        };
+        let limits = ossm::safety::SafetyLimits {
+            speed: value(0)?,
+            depth: value(1)?,
+            stroke: value(2)?,
+            acceleration: value(3)?,
+        };
+        if !limits.valid() {
+            warn!("Stored safety limits are out of range");
+            return None;
+        }
+        Some(limits)
+    }
+
+    /// Store the safety limits. Same restriction as [`save`](Self::save).
+    pub fn save_limits(&mut self, limits: &ossm::safety::SafetyLimits) -> bool {
+        let mut record = [0u8; LIMITS_RECORD_SIZE];
+        record[..4].copy_from_slice(&LIMITS_MAGIC);
+        record[4] = VERSION;
+        for (i, value) in [limits.speed, limits.depth, limits.stroke, limits.acceleration].into_iter().enumerate() {
+            record[5 + 4 * i..9 + 4 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        let crc = CRC.checksum(&record[..LIMITS_CRC_OFFSET]);
+        record[LIMITS_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+        let offset = self.offset + LIMITS_RECORD_OFFSET;
+        match crate::flash::with(|flash| flash.write(offset, &record)) {
+            Some(Ok(())) => {
+                info!("Stored the safety limits");
+                true
+            }
+            Some(Err(err)) => {
+                warn!("Could not store the safety limits: {:?}", err);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Store the control code. Same restriction as [`save`](Self::save).

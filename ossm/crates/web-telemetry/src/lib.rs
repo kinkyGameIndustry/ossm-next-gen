@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod control;
 pub mod diagnostics;
 mod json;
+pub mod limits;
 pub mod mdns;
 pub mod secure;
 mod server;
@@ -57,6 +58,9 @@ pub struct Security {
     /// Stores a new control code chosen by the controlling client (`code`
     /// message). `None`: the code can not be changed.
     pub change_code: Option<fn(&ControlCode) -> Result<(), &'static str>>,
+    /// Stores changed safety limits (`limits` message), see [`limits`].
+    /// `None`: they apply until the next restart.
+    pub save_limits: Option<limits::SaveLimits>,
 }
 
 /// Machine information sent to clients when they connect.
@@ -94,6 +98,8 @@ pub fn start(
     security: Security,
 ) {
     control::init(security.control_code, security.change_code);
+    limits::init(security.save_limits);
+    spawner.must_spawn(limits::save_task(motion.clone(), remote));
     for id in 0..CONNECTIONS {
         spawner.must_spawn(server::connection_task(
             id,

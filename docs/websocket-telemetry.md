@@ -495,8 +495,14 @@ can finish moving to and hold. See [manual control](../README.md#move-the-rod-wi
   but stays homed, so `resume` continues) and the client loses control
   (`{"type":"control","state":"lost"}`). The viewer takes control back by itself.
 - Every wrong code waits 1 second; after 3 wrong codes the connection is closed.
+- **Stop for everyone**: any client with the access key can send `stop`, also without control
+  (a second phone, or the viewer before it is unlocked). The viewer shows **Stop** whenever the
+  machine runs.
+- **Release**: `{"type":"release"}` gives up control and leaves the machine as it is (a running
+  pattern keeps running). Answer: `{"type":"control","state":"released"}`. Only going quiet or
+  disconnecting pauses the machine.
 - Settings are limited to their ranges by the pattern engine, and the motion controller enforces
-  the machine's motion limits, as for every remote.
+  the machine's motion limits and the [safety limits](#safety-limits), as for every remote.
 - On boards with an RGB status LED (OSSM Alt Edition), the LED **breathes** in the machine's color
   while a client is in control, so you can see at the machine that an app can move it.
 
@@ -507,7 +513,10 @@ can finish moving to and hold. See [manual control](../README.md#move-the-rod-wi
 | `{"type":"auth","code":"042137"}` | Take control. Answer: `{"type":"auth","ok":true}`, or `ok:false` with `reason` `code`, `busy` or `disabled` |
 | `{"type":"ping"}` | Keeps control (any message does) |
 | `{"type":"play","pattern":7}` | Play a pattern (`idx` from `hello`), also to switch patterns |
-| `{"type":"pause"}`, `{"type":"resume"}`, `{"type":"stop"}` | |
+| `{"type":"pause"}`, `{"type":"resume"}` | |
+| `{"type":"stop"}` | Stop. Also allowed without control |
+| `{"type":"release"}` | Give up control; the machine goes on as it is. Answer: `{"type":"control","state":"released"}` |
+| `{"type":"limits","speed":0.5,"depth":0.8,"stroke":0.6,"acceleration":0.3}` | Safety limits, any of them, see [Safety limits](#safety-limits). Answer: `{"type":"limits","ok":true}`, or `ok:false` with `reason` `invalid`, `moving` or `store_failed` |
 | `{"type":"move","position":0.42}` | Move to a position (fraction of the range, 0–1) and hold it: manual control. The position is kept within the set depth and stroke (`depth - stroke` to `depth`), the range patterns move in. Stops a pattern; homes first if needed. Uses the current speed (at least 2% of the max velocity). A new position replaces the target of the move in progress right away, so the machine follows a drag smoothly (at most 10 updates per second are passed on). `play` returns to a pattern, `pause` stops following. The state then shows `"engine":"manual"` |
 | `{"type":"set","speed":0.5,"depth":0.8,"stroke":0.4,"sensation":-0.2}` | Any of these: speed, depth, stroke 0..1, sensation -1..1 (same as in `state`) |
 | `{"type":"tracking","give":12,"hold":1000,"after":"shorter"}` | Torque settings: any of the fields below, applied right away (also while moving) until the machine restarts. A field that is present must be valid, or nothing changes. The reply is `{"type":"tracking","ok":true}` or `ok:false`. The current settings are in `state.tracking`. Older clients may send `speed` for `rspeed` and `stall` for `detect` |
@@ -533,7 +542,37 @@ Settings of the `tracking` message (defaults = the viewer's "Balanced" profile):
 | `error` | 2–10 mm | 6 | Position error that starts the check for resistance |
 
 Without control, commands are answered with `{"type":"error","message":"not in control"}`, except
-`move`, which is ignored silently (a client that just lost control may still send many).
+`stop`, which works for everyone, and `move`, which is ignored silently (a client that just lost
+control may still send many).
+
+### Safety Limits
+
+From version 2.3.0 the owner can limit what the machine may do, for every app and remote
+(viewer, M5, BLE). Each limit is a fraction of the machine's maximum:
+
+| Field | Minimum | Limits |
+|---|---|---|
+| `speed` | 0.05 | Velocity, as a fraction of `maxVelocity` from `hello` |
+| `depth` | 0.1 | The deepest position, as a fraction of the range (0 is the shallow end) |
+| `stroke` | 0.05 | The stroke length, as a fraction of the range |
+| `acceleration` | 0.05 | Acceleration, as a fraction of `maxAcceleration` from `hello` |
+
+The motion controller applies speed, depth and acceleration to every move, including manual
+control and Torque's recovery; the pattern engine applies the stroke. `set` values above a limit
+are lowered to it, so `state` shows what the machine really does. STOP still brakes with the
+full acceleration.
+
+The machine sends the limits in force once a client connects, and again when they change:
+
+```json
+{"type":"limits","speed":0.500,"depth":0.800,"stroke":1.000,"acceleration":1.000}
+```
+
+The controlling client changes them with the `limits` message. Lowering a limit is always
+allowed and applies from the next move. Raising one needs the machine to stand still: no
+pattern or manual control running (`reason` `moving` otherwise). The machine keeps the limits
+across restarts and firmware updates; a change made while it moves is stored once it stands
+still. In the viewer: **Settings → Safety limits**. The sliders in **Live** stop at the limits.
 
 ```js
 import { startSession, decodeKey } from "http://ossm.local/ossm-secure.js";

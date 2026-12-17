@@ -17,6 +17,7 @@ mod observer;
 pub mod planner;
 pub mod range;
 mod receiver;
+pub mod safety;
 mod sender;
 mod state;
 pub mod tracking;

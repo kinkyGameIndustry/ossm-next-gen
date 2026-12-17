@@ -2,6 +2,7 @@ use num_traits::float::Float;
 use rsruckig::prelude::*;
 
 use crate::background;
+use crate::safety;
 use crate::tracking::{self, Cycle, Feedback, Limit, Phase, Reaction, Recovery, Step};
 use crate::command::{Cancelled, MotionCommand, StateCommand, StateResponse};
 use crate::state::MotionPhase;
@@ -653,7 +654,7 @@ impl<'a, B: Board> MotionController<'a, B> {
                 cycle.enter(Phase::Give, position, now);
                 let acceleration = self.target.map_or(f64::INFINITY, |t| t.acceleration);
                 let acceleration = f64::from(cfg.acceleration_mm_s2).min(acceleration);
-                let speed = f64::from(cfg.give_speed_mm_s);
+                let speed = f64::from(cfg.give_speed_mm_s).min(self.speed_cap_mm_s());
                 self.board.set_position(position).await?;
                 self.commanded_mm = position;
                 self.board.recovery_limits(Some((speed, acceleration))).await?;
@@ -1253,15 +1254,28 @@ impl<'a, B: Board> MotionController<'a, B> {
         self.channels.state_resp.signal(resp);
     }
 
+    /// A target position (mm), never deeper than the safety depth limit.
     fn fraction_to_mm(&self, fraction: f64) -> f64 {
         let mm = self.limits.min_position_mm
             + fraction * (self.limits.max_position_mm - self.limits.min_position_mm);
-        mm.clamp(self.limits.min_position_mm, self.limits.max_position_mm)
+        mm.clamp(self.limits.min_position_mm, self.depth_cap_mm())
+    }
+
+    /// The deepest target allowed by the safety limits (mm).
+    fn depth_cap_mm(&self) -> f64 {
+        let depth = f64::from(safety::limits().depth).clamp(0.0, 1.0);
+        self.limits.min_position_mm + depth * (self.limits.max_position_mm - self.limits.min_position_mm)
+    }
+
+    /// The highest velocity allowed by the safety limits (mm/s).
+    fn speed_cap_mm_s(&self) -> f64 {
+        let speed = f64::from(safety::limits().speed).clamp(0.0, 1.0);
+        (speed * self.limits.max_velocity_mm_s).max(MIN_VELOCITY)
     }
 
     fn fraction_to_velocity(&self, fraction: f64) -> f64 {
         let mm_s = fraction * self.limits.max_velocity_mm_s;
-        mm_s.clamp(MIN_VELOCITY, self.limits.max_velocity_mm_s)
+        mm_s.clamp(MIN_VELOCITY, self.speed_cap_mm_s())
     }
 
     fn ramp_by_exponent(&self, value: f64, exponent: f64) -> f64 {
@@ -1291,9 +1305,11 @@ impl<'a, B: Board> MotionController<'a, B> {
 
     /// Acceleration limit for a move: a fraction of the machine maximum, never
     /// below 1% of it (a degenerate Ruckig input otherwise).
+    /// Also never above the safety acceleration limit.
     fn fraction_to_acceleration(&self, fraction: Option<f64>) -> f64 {
-        let max = self.limits.max_acceleration_mm_s2;
-        fraction.map_or(max, |f| (f * max).clamp(0.01 * max, max))
+        let machine = self.limits.max_acceleration_mm_s2;
+        let max = f64::from(safety::limits().acceleration).clamp(0.01, 1.0) * machine;
+        fraction.map_or(max, |f| (f * machine).clamp(0.01 * machine, max))
     }
 
     /// Velocity to arrive at `position` with (mm/s): at most `speed`, and
@@ -1305,7 +1321,7 @@ impl<'a, B: Board> MotionController<'a, B> {
         let range = self.limits.max_position_mm - self.limits.min_position_mm;
         let velocity = (fractions_per_s * range).clamp(-speed, speed);
         let room = if velocity > 0.0 {
-            self.limits.max_position_mm - position
+            self.depth_cap_mm() - position
         } else {
             position - self.limits.min_position_mm
         };

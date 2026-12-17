@@ -379,6 +379,17 @@ impl Platform for Esp32s3 {
             let mode = network::initial_mode(store.as_mut());
             let key = store.as_mut().and_then(|store| store.load_key());
             let code = store.as_mut().and_then(|store| store.load_code());
+            // Before the first move: the owner's limits apply from the start
+            if let Some(limits) = store.as_mut().and_then(|store| store.load_limits()) {
+                ossm::safety::set(limits);
+                info!(
+                    "Safety limits: speed {:.0}%, depth {:.0}%, stroke {:.0}%, acceleration {:.0}%",
+                    limits.speed * 100.0,
+                    limits.depth * 100.0,
+                    limits.stroke * 100.0,
+                    limits.acceleration * 100.0
+                );
+            }
             self.wifi = Some((mode, store, key, code));
         }
 

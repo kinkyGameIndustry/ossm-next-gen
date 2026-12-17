@@ -66,7 +66,7 @@ $("theme").onclick=()=>{
   root.classList.toggle("light"); renderTheme();
   try { localStorage.setItem("ossm-theme",root.classList.contains("light")?"light":"dark"); } catch {}
 };
-const titles={resistance:"Torque · Advanced",access:"Pair OSSM",debug:"Debug",graphs:"Motion graph",options:"Settings",firmware:"Firmware"};
+const titles={safety:"Safety limits",resistance:"Torque · Advanced",access:"Pair OSSM",debug:"Debug",graphs:"Motion graph",options:"Settings",firmware:"Firmware"};
 function openPanel(id) {
   $("heading").textContent=titles[id];
   for(const name of Object.keys(titles)) $(name+"Panel").hidden=id!==name;
@@ -76,10 +76,12 @@ function openPanel(id) {
     else loadSim();
   }
   if (id === "resistance") { $("trackingMessage").textContent=""; renderResistance(); }
+  if (id === "safety") { safetyDraft = null; $("safetyMessage").textContent = ""; renderSafety(); }
   $(id+"Panel").scrollTop=0;
   $("close").focus();
 }
-for(const id of Object.keys(titles)) $(id).onclick=()=>openPanel(id);
+// Panels with their own button; the others open from Settings
+for(const id of Object.keys(titles)) if($(id)) $(id).onclick=()=>openPanel(id);
 for(const button of document.querySelectorAll("[data-panel]")) button.onclick=()=>openPanel(button.dataset.panel);
 $("close").onclick=()=>$("sheet").close();
 const ota=setupUpdates(S,send,renderControls);
@@ -195,6 +197,65 @@ function renderResistance() {
   if (!allowed) $("trackingMessage").textContent = "Unlock controls to make changes.";
   else if ($("trackingMessage").textContent.startsWith("Unlock")) $("trackingMessage").textContent = "";
 }
+// ---- Safety limits: the most the machine may do, set per machine ----
+// In percent of the machine's maxima. S.limits stays null with firmware
+// that does not send them.
+const LIMITS = {
+  speed: {name: "Max speed", min: 5, value: v => S.units === "abs" ? Math.round(v * S.info.maxVelocity / 100) + " mm/s" : v + "%"},
+  depth: {name: "Max depth", min: 10, value: v => S.units === "abs" ? Math.round(v * span() / 100) + " mm" : v + "%"},
+  stroke: {name: "Max stroke", min: 5, value: v => S.units === "abs" ? Math.round(v * span() / 100) + " mm" : v + "%"},
+  acceleration: {name: "Max acceleration", min: 5, value: v => v + "%"},
+};
+for (const [k, d] of Object.entries(LIMITS))
+  $("safetyFaders").insertAdjacentHTML("beforeend", '<div class="fader"><label class="row" for="l_' + k + '"><span>' + d.name +
+    '</span><output id="l_' + k + 'Val" for="l_' + k + '"></output></label>' +
+    '<div class="range"><input type="range" id="l_' + k + '" min="' + d.min + '" max="100" aria-label="' + d.name + '"></div></div>');
+// Edited here, until saved
+let safetyDraft = null;
+// The limit on a main slider: only in Live, where the machine applies it
+const cap = k => S.mode === "live" && S.limits ? S.limits[k] : 100;
+const safetyAllowed = () => S.control && S.connected && !ota.busy && !!S.limits;
+function renderSafety() {
+  $("safetyOption").hidden = !S.limits;
+  if (!S.limits) return;
+  const values = safetyDraft || S.limits, allowed = safetyAllowed();
+  for (const [k, d] of Object.entries(LIMITS)) {
+    const input = $("l_" + k);
+    if (document.activeElement !== input || !allowed) input.value = values[k];
+    input.disabled = !allowed;
+    fillRange(input);
+    $("l_" + k + "Val").value = d.value(values[k]);
+  }
+  const changed = !!safetyDraft && Object.keys(LIMITS).some(k => safetyDraft[k] !== S.limits[k]);
+  $("safetySave").disabled = !allowed || !changed;
+  if (!allowed) $("safetyMessage").textContent = "Unlock controls to change the limits.";
+  else if ($("safetyMessage").textContent.startsWith("Unlock")) $("safetyMessage").textContent = "";
+}
+for (const k of Object.keys(LIMITS)) $("l_" + k).oninput = e => {
+  if (!safetyAllowed()) return;
+  safetyDraft = {...(safetyDraft || S.limits), [k]: +e.target.value};
+  $("safetyMessage").textContent = "";
+  renderSafety();
+};
+$("safetySave").onclick = () => {
+  if (!safetyAllowed() || !safetyDraft) return;
+  const fraction = k => Math.round(safetyDraft[k]) / 100;
+  send({type: "limits", speed: fraction("speed"), depth: fraction("depth"), stroke: fraction("stroke"), acceleration: fraction("acceleration")});
+  $("safetySave").disabled = true;
+  $("safetyMessage").textContent = "Saving…";
+};
+function limitsReply(m) {
+  if (m.ok) {
+    safetyDraft = null;
+    $("safetyMessage").textContent = "Saved.";
+  } else {
+    $("safetyMessage").textContent = {moving: "Stop the machine to raise a limit.", invalid: "A limit is too low.",
+      store_failed: "Applied, but could not be stored. It resets after a restart."}[m.reason] || "Not applied.";
+    if (m.reason === "store_failed") safetyDraft = null;
+  }
+  renderSafety();
+}
+
 // The phase of the Torque pattern, for the chip above the graph
 const PHASE_COLORS = {give: "#f5b34238", hold: "#5ab4ff38", retry: "#8b5cf640"};
 function phaseText(now = performance.now()) {
@@ -328,7 +389,9 @@ function renderPlayPause() {
   renderResistance();
   const live=S.mode==="live", action=playPauseAction();
   const unlocked=S.control && S.connected && !ota.busy;
-  const showStop=unlocked && (live || !["idle","ready"].includes(S.device?.engine));
+  // Without control: whenever the machine runs
+  const running=S.connected && !["idle","ready"].includes(S.device?.engine ?? "idle");
+  const showStop=unlocked ? live || running : running && !ota.busy;
   $("fixedPin").hidden = !unlocked || !!S.info.codeChange;
   $("changePin").hidden = !unlocked || !S.info.codeChange;
   $("access").hidden = !!S.key;
@@ -342,7 +405,7 @@ function renderPlayPause() {
   const title=live ? action?.label || "Start" : S.playing ? "Pause" : "Start";
   label("toggle",title==="Pause"?"pause":"play",title);
   $("stop").hidden=!showStop;
-  $("sheetStop").hidden=!unlocked || S.status?.motor==="disabled";
+  $("sheetStop").hidden=!(unlocked || running) || S.status?.motor==="disabled";
   label("stop","stop",live?"Stop":"Stop OSSM");
 }
 function renderControls(){
@@ -359,8 +422,10 @@ function renderControls(){
   $("patternDesc").textContent=meta?.description || "";
   const locked=live && (!S.control || !S.device || ota.busy);
   sel.disabled=locked;
-  const limit=live && s.engine==="manual" && S.selected==null ? 100 : speedLimit(s,pattern);
+  const limit=Math.min(cap("speed"),live && s.engine==="manual" && S.selected==null ? 100 : speedLimit(s,pattern));
   $("speed").max=limit;
+  $("depth").max=cap("depth");
+  $("stroke").max=cap("stroke");
   const feel=sensationMeta(meta?.name);
   if($("sensationName").textContent!==feel.name){
     $("sensationName").textContent=feel.name;
@@ -372,12 +437,13 @@ function renderControls(){
     input.value=s[k];input.disabled=locked || (k==="speed" && !limit);fillRange(input);
     let value=s[k]+"%";
     if(k==="speed" && limit<100) value=input.value+"% · max. "+limit+"%";
+    if((k==="depth" || k==="stroke") && cap(k)<100) value=input.value+"% · max. "+cap(k)+"%";
     if(k==="sensation" && feel.value) value=feel.value(s[k]);
     // Torque: show the motor output when the tracking settings cap the force
     if(k==="sensation" && limit<100 && torqueOutput(s)<(s[k]+100)/2) value+=" · output "+torqueOutput(s)+"%";
     if(S.units==="abs" && (k==="depth" || k==="stroke")){
       const percent=k==="depth"?s.depth:Math.min(s.depth,s.stroke);
-      value=Math.round(percent*span()/100)+" mm";
+      value=Math.round(percent*span()/100)+" mm"+(cap(k)<100?" · max. "+Math.round(cap(k)*span()/100)+" mm":"");
     }
     $(k+"Val").value=value;
   }
@@ -393,6 +459,7 @@ function renderControls(){
   for(const b of $("unitSeg").children) b.setAttribute("aria-pressed",b.dataset.v===S.units);
   label("firmware","firmware","Firmware"+(S.connected && /^\d+\.\d+\.\d+$/.test(S.info.firmware?.version)?" v"+S.info.firmware.version:"")+ico("arr"));
   renderPlayPause();
+  renderSafety();
   ota.render();
 }
 for(const mode of ["live","preview"]) $(mode).onclick=()=>{
@@ -502,9 +569,10 @@ $("toggle").onclick=()=>{
   else send({type: action.type});
 };
 
+// Anyone connected can stop the machine, also without control
 $("stop").onclick=$("sheetStop").onclick=()=>{
   cancelDrag();
-  if(S.control) send({type:"stop"});
+  if(S.connected) send({type:"stop"});
 };
 // The M5 and setup helper put credentials in the URL fragment. Never mix a
 // new device's key with the PIN remembered for another device on this host.
@@ -696,6 +764,13 @@ function handle(m) {
       } catch {}
       S.info = m; $("stFw").textContent = `protocol ${m.protocol}`; renderControls(); recompute(true);
       S.authRetries = 3; authenticate();
+    } else if (m.type === "limits") {
+      if ("ok" in m) limitsReply(m);
+      else {
+        const pct = x => Math.round(x * 100);
+        S.limits = {speed: pct(m.speed), depth: pct(m.depth), stroke: pct(m.stroke), acceleration: pct(m.acceleration)};
+        renderControls(); recompute();
+      }
     } else if (m.type === "tracking") {
       $("trackingMessage").textContent=m.ok?"":"Not applied. Unlock controls and try again.";
     } else if (m.type === "update") {

@@ -1,5 +1,6 @@
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::watch::Watch;
+use ossm::safety::SafetyLimits;
 
 /// The depth, stroke, speed and sensation the user has chosen for the
 /// running pattern.
@@ -24,7 +25,7 @@ impl PatternState {
         sensation: 0.0,
     };
 
-    /// Apply one update, clamped to its range.
+    /// Apply one update, clamped to its range and to the safety limits.
     pub fn apply(&mut self, update: PatternUpdate) -> Result<(), InvalidUpdate> {
         if !update.value().is_finite() {
             return Err(InvalidUpdate);
@@ -35,7 +36,24 @@ impl PatternState {
             PatternUpdate::Depth(value) => self.depth = value.clamp(0.0, 1.0),
             PatternUpdate::Sensation(value) => self.sensation = value.clamp(-1.0, 1.0),
         }
+        *self = self.limited();
         Ok(())
+    }
+
+    /// Within the safety limits in force, see [`limited_by`](Self::limited_by).
+    pub fn limited(&self) -> Self {
+        self.limited_by(&ossm::safety::limits())
+    }
+
+    /// Speed, depth and stroke no higher than `limits`. A lower depth keeps
+    /// the stroke, so the pattern moves shallower instead of shorter.
+    pub fn limited_by(&self, limits: &SafetyLimits) -> Self {
+        Self {
+            speed: self.speed.min(f64::from(limits.speed)),
+            depth: self.depth.min(f64::from(limits.depth)),
+            stroke: self.stroke.min(f64::from(limits.stroke)),
+            sensation: self.sensation,
+        }
     }
 }
 
@@ -89,3 +107,23 @@ pub type SharedPatternState = Watch<CriticalSectionRawMutex, PatternState, 1>;
 
 /// Where manual control wants the machine, as a fraction of its range.
 pub type SharedManualTarget = Watch<CriticalSectionRawMutex, f64, 1>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safety_limits_cap_speed_depth_and_stroke() {
+        // Exact in f32 and f64
+        let limits = SafetyLimits { speed: 0.5, depth: 0.75, stroke: 0.25, acceleration: 1.0 };
+        let state = PatternState { depth: 0.9, stroke: 0.8, speed: 0.7, sensation: -0.4 };
+        assert_eq!(
+            state.limited_by(&limits),
+            PatternState { depth: 0.75, stroke: 0.25, speed: 0.5, sensation: -0.4 }
+        );
+        // Values below the limits stay
+        let low = PatternState { depth: 0.2, stroke: 0.1, speed: 0.1, sensation: 0.0 };
+        assert_eq!(low.limited_by(&limits), low);
+        assert_eq!(state.limited_by(&SafetyLimits::NONE), state);
+    }
+}

@@ -30,6 +30,8 @@ pub mod platform;
 
 /// Whether the machine is homed (calibrated), and how homing went.
 pub use ossm_core::homing;
+/// Per-machine safety limits, see [`ossm_core::safety`].
+pub use ossm_core::safety;
 /// Plans manual moves outside the motion loop (see `ossm_core::background`).
 pub use ossm_core::background;
 
