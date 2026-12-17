@@ -123,6 +123,10 @@ pub enum Command<'a> {
     /// Safety limits, any of: speed, depth, stroke, acceleration (fractions
     /// of the machine's maxima, see [`ossm::safety`])
     Limits(ossm::safety::Update),
+    /// Save what runs now, with this pattern, as preset `slot` (0..6)
+    SavePreset { slot: usize, pattern: usize },
+    /// Empty preset `slot`
+    ClearPreset { slot: usize },
 }
 
 /// Parse a message like `{"type":"play","pattern":3}`. Only flat objects with
@@ -143,6 +147,17 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
         "stop" => Some(Command::Stop),
         "release" => Some(Command::Release),
         "limits" => limits_update(text).map(Command::Limits),
+        "preset" => {
+            let index = |name| {
+                number_field(text, name).filter(|n| *n >= 0.0 && *n < 256.0 && *n == (*n as usize) as f64).map(|n| n as usize)
+            };
+            let slot = index("slot").filter(|slot| *slot < crate::presets::SLOTS)?;
+            if raw_field(text, "clear").is_some_and(|value| value.starts_with("true")) {
+                Some(Command::ClearPreset { slot })
+            } else {
+                index("pattern").map(|pattern| Command::SavePreset { slot, pattern })
+            }
+        }
         "tracking" => tracking_update(text).map(Command::Tracking),
         "update" => {
             let size = number_field(text, "size")?;
@@ -428,6 +443,22 @@ mod tests {
             r#"{"type":"limits","depth":-0.1}"#,
             r#"{"type":"limits","stroke":"half"}"#,
             r#"{"type":"limits","speed":0.5,"acceleration":2}"#,
+        ] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_presets() {
+        assert_eq!(parse(r#"{"type":"preset","slot":0,"pattern":3}"#), Some(Command::SavePreset { slot: 0, pattern: 3 }));
+        assert_eq!(parse(r#"{"type":"preset","slot":5,"clear":true}"#), Some(Command::ClearPreset { slot: 5 }));
+        for bad in [
+            r#"{"type":"preset","slot":6,"pattern":0}"#,
+            r#"{"type":"preset","slot":-1,"pattern":0}"#,
+            r#"{"type":"preset","slot":1.5,"pattern":0}"#,
+            r#"{"type":"preset","slot":1}"#,
+            r#"{"type":"preset","slot":1,"clear":false}"#,
+            r#"{"type":"preset","pattern":1}"#,
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }

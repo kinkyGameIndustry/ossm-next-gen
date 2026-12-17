@@ -1,0 +1,205 @@
+//! Presets: six slots for a pattern with its settings, kept on the machine so
+//! every app sees the same ones. Also the last settings, which apply again
+//! after a restart (except the speed: the machine never starts by itself, and
+//! always starts from speed 0).
+//!
+//! A preset is saved from what the machine runs now: the pattern state
+//! (depth, stroke, speed, sensation) and the Torque settings. Loading one is
+//! up to the client, with the usual `set`, `tracking` and `play` messages.
+
+use core::cell::Cell;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use ossm::tracking::{After, RetryForce, Settings};
+use pattern_engine::PatternState;
+
+/// Number of preset slots.
+pub const SLOTS: usize = 6;
+/// Size of a stored preset (see [`Snapshot::to_bytes`]).
+pub const RECORD_BYTES: usize = 32;
+
+/// Stores a preset (`slot` 0..[`SLOTS`]) or the last settings (`slot` ==
+/// [`SLOTS`]), or erases it (`None`).
+pub type SaveSnapshot = fn(slot: usize, record: Option<&[u8; RECORD_BYTES]>) -> Result<(), &'static str>;
+
+/// A pattern with its settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Snapshot {
+    /// Index in `pattern_list()`
+    pub pattern: u8,
+    pub depth: f32,
+    pub stroke: f32,
+    pub speed: f32,
+    /// -1..1
+    pub sensation: f32,
+    pub tracking: Settings,
+}
+
+const VERSION: u8 = 1;
+
+impl Snapshot {
+    pub fn new(pattern: u8, state: &PatternState, tracking: Settings) -> Self {
+        Self {
+            pattern,
+            depth: state.depth as f32,
+            stroke: state.stroke as f32,
+            speed: state.speed as f32,
+            sensation: state.sensation as f32,
+            tracking,
+        }
+    }
+
+    /// Fractions in 1/10000, so a snapshot survives the round trip exactly.
+    pub fn to_bytes(&self) -> [u8; RECORD_BYTES] {
+        let fraction = |value: f32| ((value.clamp(0.0, 1.0) * 10_000.0 + 0.5) as u16).to_le_bytes();
+        let signed = |value: f32| {
+            let scaled = value.clamp(-1.0, 1.0) * 10_000.0;
+            (if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 } as i16).to_le_bytes()
+        };
+        let t = &self.tracking;
+        let mut out = [0u8; RECORD_BYTES];
+        out[0] = VERSION;
+        out[1] = self.pattern;
+        out[2..4].copy_from_slice(&fraction(self.depth));
+        out[4..6].copy_from_slice(&fraction(self.stroke));
+        out[6..8].copy_from_slice(&fraction(self.speed));
+        out[8..10].copy_from_slice(&signed(self.sensation));
+        out[10..12].copy_from_slice(&t.output_pct.to_le_bytes());
+        out[12..14].copy_from_slice(&t.acceleration_mm_s2.to_le_bytes());
+        out[14..16].copy_from_slice(&t.error_mm.to_le_bytes());
+        out[16..18].copy_from_slice(&t.give_mm.to_le_bytes());
+        out[18..20].copy_from_slice(&t.hold_ms.to_le_bytes());
+        out[20] = t.attempts;
+        out[21..23].copy_from_slice(&t.give_speed_mm_s.to_le_bytes());
+        out[23..25].copy_from_slice(&t.retry_speed_mm_s.to_le_bytes());
+        out[25] = match t.retry_force {
+            RetryForce::Softer => 0,
+            RetryForce::Same => 1,
+            RetryForce::Build => 2,
+        };
+        out[26] = match t.after {
+            After::Shorter => 0,
+            After::Reverse => 1,
+            After::Pause => 2,
+        };
+        out[27..29].copy_from_slice(&t.creep_mm.to_le_bytes());
+        out[29..31].copy_from_slice(&t.detect_ms.to_le_bytes());
+        out
+    }
+
+    /// `None` for another version or values out of range.
+    pub fn from_bytes(bytes: &[u8; RECORD_BYTES]) -> Option<Self> {
+        if bytes[0] != VERSION {
+            return None;
+        }
+        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        let fraction = |i: usize| {
+            let raw = u16_at(i);
+            (raw <= 10_000).then_some(f32::from(raw) / 10_000.0)
+        };
+        let sensation = i16::from_le_bytes([bytes[8], bytes[9]]);
+        if !(-10_000..=10_000).contains(&sensation) {
+            return None;
+        }
+        let tracking = Settings {
+            output_pct: u16_at(10),
+            acceleration_mm_s2: u16_at(12),
+            error_mm: u16_at(14),
+            give_mm: u16_at(16),
+            hold_ms: u16_at(18),
+            attempts: bytes[20],
+            give_speed_mm_s: u16_at(21),
+            retry_speed_mm_s: u16_at(23),
+            retry_force: [RetryForce::Softer, RetryForce::Same, RetryForce::Build].get(usize::from(bytes[25])).copied()?,
+            after: [After::Shorter, After::Reverse, After::Pause].get(usize::from(bytes[26])).copied()?,
+            creep_mm: u16_at(27),
+            detect_ms: u16_at(29),
+        };
+        if !tracking.valid() || usize::from(bytes[1]) >= pattern_engine::pattern_list().len() {
+            return None;
+        }
+        Some(Self {
+            pattern: bytes[1],
+            depth: fraction(2)?,
+            stroke: fraction(4)?,
+            speed: fraction(6)?,
+            sensation: f32::from(sensation) / 10_000.0,
+            tracking,
+        })
+    }
+}
+
+static PRESETS: Mutex<CriticalSectionRawMutex, Cell<[Option<Snapshot>; SLOTS]>> = Mutex::new(Cell::new([None; SLOTS]));
+/// Changes with every preset change, so clients get the new ones
+static VERSION_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn init(presets: [Option<Snapshot>; SLOTS]) {
+    PRESETS.lock(|cell| cell.set(presets));
+    VERSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+}
+
+/// All presets.
+pub fn all() -> [Option<Snapshot>; SLOTS] {
+    PRESETS.lock(Cell::get)
+}
+
+/// Changes whenever a preset changes.
+pub(crate) fn version() -> u32 {
+    VERSION_COUNTER.load(Ordering::Relaxed)
+}
+
+/// Puts `preset` in `slot` (the caller checked the slot).
+pub(crate) fn set(slot: usize, preset: Option<Snapshot>) {
+    PRESETS.lock(|cell| {
+        let mut presets = cell.get();
+        presets[slot] = preset;
+        cell.set(presets);
+    });
+    VERSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_survives_storage() {
+        let tracking = Settings {
+            output_pct: 40,
+            acceleration_mm_s2: 150,
+            error_mm: 4,
+            give_mm: 25,
+            hold_ms: 2000,
+            attempts: 6,
+            give_speed_mm_s: 120,
+            retry_speed_mm_s: 5,
+            retry_force: RetryForce::Build,
+            after: After::Pause,
+            creep_mm: 10,
+            detect_ms: 1000,
+        };
+        let state = PatternState { depth: 0.8125, stroke: 0.25, speed: 1.0, sensation: -0.5 };
+        let snapshot = Snapshot::new(3, &state, tracking);
+        assert_eq!(Snapshot::from_bytes(&snapshot.to_bytes()), Some(snapshot));
+        let default = Snapshot::new(0, &PatternState::DEFAULT, Settings::DEFAULT);
+        assert_eq!(Snapshot::from_bytes(&default.to_bytes()), Some(default));
+        // Not exact in 1/10000: rounded, never out of range
+        let odd = Snapshot::new(1, &PatternState { depth: 0.33333, stroke: 1.0, speed: 0.0, sensation: -1.0 }, tracking);
+        let back = Snapshot::from_bytes(&odd.to_bytes()).unwrap();
+        assert!((back.depth - 0.3333).abs() < 1e-6 && back.sensation == -1.0 && back.stroke == 1.0);
+    }
+
+    #[test]
+    fn rejects_records_that_are_not_presets() {
+        let good = Snapshot::new(2, &PatternState::DEFAULT, Settings::DEFAULT).to_bytes();
+        // Erased flash
+        assert_eq!(Snapshot::from_bytes(&[0xFF; RECORD_BYTES]), None);
+        assert_eq!(Snapshot::from_bytes(&[0; RECORD_BYTES]), None);
+        for (index, value) in [(0, 2), (1, 200), (3, 0xFF), (9, 0x7F), (10, 0), (20, 0), (25, 3), (26, 9)] {
+            let mut bad = good;
+            bad[index] = value;
+            assert_eq!(Snapshot::from_bytes(&bad), None, "byte {index} = {value}");
+        }
+    }
+}

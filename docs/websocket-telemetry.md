@@ -406,6 +406,7 @@ The pattern engine. Sent when it changes, and at least once per second.
 |-------------|-------------------------------------------------------------------------|
 | `engine`    | `idle`, `homing`, `ready`, `playing`, `manual` or `paused`                        |
 | `pattern`   | Index into `patterns`, `null` when no pattern is selected               |
+| `last`      | From 2.3.0: the pattern last played, or restored after a restart (also while idle) |
 | `depth`     | 0..1 of the machine range                                               |
 | `stroke`    | 0..1 of the machine range, limited to `depth`. Shallowest = depth − stroke |
 | `speed`     | 0..1 of `maxVelocity`                                                   |
@@ -516,6 +517,7 @@ can finish moving to and hold. See [manual control](../README.md#move-the-rod-wi
 | `{"type":"pause"}`, `{"type":"resume"}` | |
 | `{"type":"stop"}` | Stop. Also allowed without control |
 | `{"type":"release"}` | Give up control; the machine goes on as it is. Answer: `{"type":"control","state":"released"}` |
+| `{"type":"preset","slot":2,"pattern":3}` | Save what runs now (depth, stroke, speed, sensation and the Torque settings) with pattern 3 as preset `slot` 0–5, see [Presets](#presets). `{"type":"preset","slot":2,"clear":true}` empties it. Answer: `{"type":"preset","ok":true}`, or `ok:false` with `reason` `invalid` or `store_failed` |
 | `{"type":"limits","speed":0.5,"depth":0.8,"stroke":0.6,"acceleration":0.3}` | Safety limits, any of them, see [Safety limits](#safety-limits). Answer: `{"type":"limits","ok":true}`, or `ok:false` with `reason` `invalid`, `moving` or `store_failed` |
 | `{"type":"move","position":0.42}` | Move to a position (fraction of the range, 0–1) and hold it: manual control. The position is kept within the set depth and stroke (`depth - stroke` to `depth`), the range patterns move in. Stops a pattern; homes first if needed. Uses the current speed (at least 2% of the max velocity). A new position replaces the target of the move in progress right away, so the machine follows a drag smoothly (at most 10 updates per second are passed on). `play` returns to a pattern, `pause` stops following. The state then shows `"engine":"manual"` |
 | `{"type":"set","speed":0.5,"depth":0.8,"stroke":0.4,"sensation":-0.2}` | Any of these: speed, depth, stroke 0..1, sensation -1..1 (same as in `state`) |
@@ -573,6 +575,29 @@ allowed and applies from the next move. Raising one needs the machine to stand s
 pattern or manual control running (`reason` `moving` otherwise). The machine keeps the limits
 across restarts and firmware updates; a change made while it moves is stored once it stands
 still. In the viewer: **Settings → Safety limits**. The sliders in **Live** stop at the limits.
+
+### Presets
+
+From version 2.3.0 the machine keeps six presets, so every phone and computer sees the same
+ones. A preset is a pattern with its depth, stroke, speed, sensation and Torque settings. The
+machine sends each slot once a client connects, and again when it changes:
+
+```json
+{"type":"preset","slot":0,"pattern":3,"depth":0.800,"stroke":0.600,"speed":0.400,"sensation":0.000,"tracking":{"output":100,"accel":100,"error":6,"give":12,"hold":1000,"attempts":3,"gspeed":60,"rspeed":25,"rforce":"same","after":"shorter","creep":0,"detect":300}}
+{"type":"preset","slot":1,"empty":true}
+```
+
+Loading is up to the client: `set` the values, send `tracking` with the `tracking` object, and
+choose the pattern. Loading never starts the machine. In the viewer: **Presets** in the footer.
+
+The machine also keeps the **last settings** (depth, stroke, sensation, the pattern last played
+and the Torque settings) and applies them again after a restart. The speed is not kept: the
+machine never starts by itself and always starts from speed 0. `state` has the pattern last
+played (or restored) as `last`, also while idle.
+
+Presets and settings are stored only while the machine stands still (writing the flash briefly
+pauses the motion core); a change made while it moves is stored once it stops. The last settings
+are stored once they stayed the same for 5 seconds.
 
 ```js
 import { startSession, decodeKey } from "http://ossm.local/ossm-secure.js";

@@ -881,6 +881,19 @@ async fn handle_message(
             info!("Client {} released control", session.id);
             reply_surely(replies, r#"{"type":"control","state":"released"}"#).await;
         }
+        Command::SavePreset { pattern, .. } if pattern >= pattern_list().len() => {
+            reply_surely(replies, r#"{"type":"preset","ok":false,"reason":"invalid"}"#).await;
+        }
+        Command::SavePreset { slot, pattern } => {
+            let snapshot = crate::presets::Snapshot::new(pattern as u8, &remote.status().pattern, ossm::tracking::settings());
+            crate::presets::set(slot, Some(snapshot));
+            info!("Client {} saved preset {}", session.id, slot + 1);
+            preset_reply(replies, crate::persist::preset(slot, crate::persist::still(motion, remote))).await;
+        }
+        Command::ClearPreset { slot } => {
+            crate::presets::set(slot, None);
+            preset_reply(replies, crate::persist::preset(slot, crate::persist::still(motion, remote))).await;
+        }
         Command::Limits(update) => match crate::limits::change(update, motion, remote) {
             Ok(()) => reply_surely(replies, r#"{"type":"limits","ok":true}"#).await,
             Err(reason) => {
@@ -940,6 +953,17 @@ async fn handle_message(
     Ok(())
 }
 
+async fn preset_reply(replies: &Replies, result: Result<(), &'static str>) {
+    match result {
+        Ok(()) => reply_surely(replies, r#"{"type":"preset","ok":true}"#).await,
+        Err(reason) => {
+            let mut text: Reply = String::new();
+            let _ = write!(text, r#"{{"type":"preset","ok":false,"reason":"{}"}}"#, reason);
+            reply_surely(replies, &text).await;
+        }
+    }
+}
+
 /// BLE can leave the machine in the built-in Idle mode. Only a new
 /// target, pattern or setting should enter pattern mode again. Leave
 /// recovery OTA and diagnostics available even if no mode is running.
@@ -996,6 +1020,7 @@ async fn write_loop(
     let mut last_state: Option<(EnginePhase, PatternState, ossm::tracking::Settings, ossm::tracking::Status)> = None;
     let mut last_status: Option<json::StatusKey> = None;
     let mut last_limits: Option<ossm::safety::SafetyLimits> = None;
+    let mut last_presets: Option<u32> = None;
     let mut message: Message = String::new();
     let mut buf = [0u8; MAX_MESSAGE + TAG_LENGTH];
 
@@ -1050,6 +1075,14 @@ async fn write_loop(
                     json::limits(&limits, &mut message);
                     send_text(writer, send, &mut buf, &message).await?;
                     last_limits = Some(limits);
+                }
+                let presets = crate::presets::version();
+                if last_presets != Some(presets) {
+                    last_presets = Some(presets);
+                    for (slot, preset) in crate::presets::all().iter().enumerate() {
+                        json::preset(slot, preset, &mut message);
+                        send_text(writer, send, &mut buf, &message).await?;
+                    }
                 }
 
                 ticks_since_status = ticks_since_status.saturating_add(1);

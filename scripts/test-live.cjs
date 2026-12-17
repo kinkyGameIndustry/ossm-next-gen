@@ -307,6 +307,8 @@ async function safety(browser) {
   assert(await owner.isDisabled("#safetySave"));
   // Lowering works while the machine runs
   await owner.locator("#sheet").evaluate(el=>el.close());
+  // The last played pattern was Torque, which has its own speed limit
+  await owner.selectOption("#pattern",{label:"Simple Stroke"});
   await owner.locator("#toggle").tap();
   await owner.waitForSelector("#state:text('Moving')");
   await owner.locator("#options").tap();
@@ -343,14 +345,46 @@ async function safety(browser) {
   await owner.waitForSelector("#safetyMessage:text('Saved')");
   await owner.locator("#close").tap();
   assert.equal(await owner.getAttribute("#depth","max"),"100");
-  if (process.env.SHOTS) {
-    await owner.locator("#options").tap();
-    await owner.locator("#safetyOption").tap();
-    await owner.screenshot({path: resolve(process.env.SHOTS, "safety-360.png")});
-  }
+  await owner.locator("#options").tap();
+  await owner.locator("#safetyOption").tap();
+  if (process.env.SHOTS) await owner.screenshot({path: resolve(process.env.SHOTS, "safety-360.png")});
+  await owner.locator("#close").tap();
+  // Presets: save what runs, load it back, clear it
+  await owner.waitForSelector("#presets:visible");
+  await owner.selectOption("#pattern",{label:"Knot"});
+  await slide(owner,"depth",70);
+  await owner.waitForTimeout(700);
+  await owner.locator("#presets").tap();
+  await owner.waitForSelector("#presetsPanel:visible");
+  assert.equal(await owner.textContent("#presetList .preset:nth-child(2) b"),"2 · Empty");
+  await owner.locator("[aria-label='Save preset 2']").tap();
+  await owner.waitForSelector("#presetMessage:text('Saved')");
+  await owner.waitForSelector("#presetList .preset:nth-child(2) b:text('2 · Knot')");
+  assert.match(await owner.textContent("#presetList .preset:nth-child(2) small"),/Depth 70%/);
+  await owner.locator("#close").tap();
+  await owner.selectOption("#pattern",{label:"Simple Stroke"});
+  await slide(owner,"depth",30);
+  await owner.waitForTimeout(700);
+  assert.equal(await owner.inputValue("#depth"),"30");
+  await owner.locator("#presets").tap();
+  await owner.locator("[aria-label='Load preset 2']").tap();
+  await owner.waitForSelector("#presetMessage:text('Press Start')");
+  await owner.locator("#close").tap();
+  await owner.waitForTimeout(900);
+  assert.equal(await owner.inputValue("#depth"),"70");
+  assert.equal(await owner.textContent("#patternName"),"Knot");
+  assert.equal(await owner.textContent("#state"),"Stopped");
+  await owner.locator("#presets").tap();
+  owner.once("dialog", dialog => dialog.accept());
+  await owner.locator("[aria-label='Clear preset 2']").tap();
+  await owner.waitForSelector("#presetList .preset:nth-child(2) b:text('2 · Empty')");
+  await owner.waitForSelector("#presetMessage:text('Cleared')");
+  if (process.env.SHOTS) await owner.screenshot({path: resolve(process.env.SHOTS, "presets-360.png")});
+  await owner.locator("#close").tap();
+  assert(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(owner.errors,[]);
   await owner.close();
-  console.log("Safety limits, stop without control passed");
+  console.log("Safety limits, stop without control and presets passed");
 }
 
 async function setup(browser) {

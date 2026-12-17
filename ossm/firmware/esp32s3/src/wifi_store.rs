@@ -44,6 +44,18 @@ const LIMITS_RECORD_OFFSET: u32 = 1536;
 const LIMITS_CRC_OFFSET: usize = 5 + 16;
 const LIMITS_RECORD_SIZE: usize = LIMITS_CRC_OFFSET + 4;
 
+/// Presets and the last settings: magic, version, slot, 32 bytes (see
+/// `web_telemetry::presets::Snapshot`), crc. One record per slot, the last
+/// settings in slot `SLOTS`.
+const SNAPSHOT_MAGIC: [u8; 4] = *b"OSPR";
+const SNAPSHOT_OFFSET: u32 = 2048;
+const SNAPSHOT_STRIDE: u32 = 64;
+const SNAPSHOT_DATA: usize = 6;
+const SNAPSHOT_CRC_OFFSET: usize = SNAPSHOT_DATA + web_telemetry::presets::RECORD_BYTES;
+const SNAPSHOT_RECORD_SIZE: usize = SNAPSHOT_CRC_OFFSET + 4;
+const _: () = assert!(SNAPSHOT_RECORD_SIZE as u32 <= SNAPSHOT_STRIDE);
+const _: () = assert!(SNAPSHOT_OFFSET + SNAPSHOT_STRIDE * (web_telemetry::presets::SLOTS as u32 + 1) <= SECTOR_SIZE);
+
 #[derive(Clone, Copy)]
 pub struct WifiStore {
     offset: u32,
@@ -163,6 +175,46 @@ impl WifiStore {
             }
             Some(Err(err)) => {
                 warn!("Could not store the safety limits: {:?}", err);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The stored preset `slot`, or the last settings (`slot` = `SLOTS`).
+    /// Same restriction as [`new`](Self::new).
+    pub fn load_snapshot(&mut self, slot: usize) -> Option<web_telemetry::presets::Snapshot> {
+        let mut record = [0u8; SNAPSHOT_RECORD_SIZE];
+        let offset = self.offset + SNAPSHOT_OFFSET + SNAPSHOT_STRIDE * slot as u32;
+        crate::flash::with(|flash| flash.read(offset, &mut record))?.ok()?;
+        if record[..4] != SNAPSHOT_MAGIC || record[4] != VERSION || usize::from(record[5]) != slot {
+            return None;
+        }
+        let crc = u32::from_le_bytes(record[SNAPSHOT_CRC_OFFSET..].try_into().ok()?);
+        if crc != CRC.checksum(&record[..SNAPSHOT_CRC_OFFSET]) {
+            warn!("Stored preset {} is corrupt", slot);
+            return None;
+        }
+        web_telemetry::presets::Snapshot::from_bytes(record[SNAPSHOT_DATA..SNAPSHOT_CRC_OFFSET].try_into().ok()?)
+    }
+
+    /// Store preset `slot` or the last settings, or erase it (`None`). Same
+    /// restriction as [`save`](Self::save).
+    pub fn save_snapshot(&mut self, slot: usize, data: Option<&[u8; web_telemetry::presets::RECORD_BYTES]>) -> bool {
+        let mut record = [0xFFu8; SNAPSHOT_RECORD_SIZE];
+        if let Some(data) = data {
+            record[..4].copy_from_slice(&SNAPSHOT_MAGIC);
+            record[4] = VERSION;
+            record[5] = slot as u8;
+            record[SNAPSHOT_DATA..SNAPSHOT_CRC_OFFSET].copy_from_slice(data);
+            let crc = CRC.checksum(&record[..SNAPSHOT_CRC_OFFSET]);
+            record[SNAPSHOT_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+        }
+        let offset = self.offset + SNAPSHOT_OFFSET + SNAPSHOT_STRIDE * slot as u32;
+        match crate::flash::with(|flash| flash.write(offset, &record)) {
+            Some(Ok(())) => true,
+            Some(Err(err)) => {
+                warn!("Could not store preset {}: {:?}", slot, err);
                 false
             }
             None => false,

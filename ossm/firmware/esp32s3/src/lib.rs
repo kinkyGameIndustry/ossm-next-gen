@@ -379,6 +379,12 @@ impl Platform for Esp32s3 {
             let mode = network::initial_mode(store.as_mut());
             let key = store.as_mut().and_then(|store| store.load_key());
             let code = store.as_mut().and_then(|store| store.load_code());
+            // Presets and the last settings, for the telemetry server
+            if let Some(store) = store.as_mut() {
+                let presets = core::array::from_fn(|slot| store.load_snapshot(slot));
+                let last = store.load_snapshot(web_telemetry::presets::SLOTS);
+                network::set_stored(presets, last);
+            }
             // Before the first move: the owner's limits apply from the start
             if let Some(limits) = store.as_mut().and_then(|store| store.load_limits()) {
                 ossm::safety::set(limits);

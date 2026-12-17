@@ -128,6 +128,12 @@ h3:first-child{margin-top:0}
 #accessMessage{color:var(--red);margin:8px 0}
 .inside>button{width:100%;margin-top:10px;min-height:48px}
 .secondary{background:var(--elev)}
+.preset{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.preset b{display:block;font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preset small{display:block;color:var(--quiet);font-size:12px;margin-top:3px}
+.preset button{min-height:40px;padding:0 14px;border-radius:11px;font-weight:650;font-size:14px}
+.preset .load{background:var(--tint);color:var(--purple)}
+.preset .clear{grid-column:3;color:var(--quiet);padding:0 4px}
 .notice{background:var(--tint);padding:14px;border-radius:13px;margin:12px 0;font-size:14px;line-height:1.5}
 .notice b{color:var(--purple)}
 .inside .tabs button{padding:0 6px;font-size:13px}
@@ -272,7 +278,7 @@ progress{width:100%;accent-color:var(--purple)}
   <button id="toggle" class="primary" hidden></button>
   <button id="stop" hidden></button>
 </div>
-<footer class="foot"><button id="firmware"></button><button id="debug"></button></footer>
+<footer class="foot"><button id="firmware"></button><button id="presets"></button><button id="debug"></button></footer>
 </div>
 <dialog class="sheet" id="sheet" aria-labelledby="heading">
  <div class="heading"><h2 id="heading"></h2><button class="square" id="close" aria-label="Close"></button></div>
@@ -287,6 +293,7 @@ progress{width:100%;accent-color:var(--purple)}
   <button id="forget" class="secondary" hidden>Forget pairing</button>
   <button id="reset" class="secondary">Reset preview</button>
   <button class="secondary" data-panel="safety" id="safetyOption" hidden>Safety limits</button>
+  <button class="secondary" data-panel="presets" id="presetsOption" hidden>Presets</button>
   <h3>Pattern</h3><p id="patternDesc"></p>
   <button class="secondary" data-panel="resistance" id="resistanceOption" hidden>Torque · Resistance</button>
   <button class="secondary" data-panel="graphs">Motion graph</button>
@@ -311,6 +318,11 @@ progress{width:100%;accent-color:var(--purple)}
   <p>At a lower motor output, Torque also limits speed and acceleration. If the way back is blocked too, the motor stops. Check the motion before you start again.</p>
   <p id="trackingMessage" role="status"></p>
   <button class="primary" id="advDone">Done</button>
+ </div>
+ <div class="inside" id="presetsPanel" hidden>
+  <p>A pattern with its sliders and Torque settings, kept on the OSSM for every device. Loading never starts the machine.</p>
+  <div id="presetList"></div>
+  <p id="presetMessage" role="status"></p>
  </div>
  <div class="inside" id="safetyPanel" hidden>
   <p>The most this machine may do, for every app and remote. The limits stay after a restart.</p>

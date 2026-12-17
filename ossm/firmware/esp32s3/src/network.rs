@@ -28,7 +28,7 @@ use log::{error, info, warn};
 use ossm::motion::{MotionObserver, MotionPhase};
 use ossm::OssmMode;
 use ossm::platform::RemoteHandle;
-use web_telemetry::{AccessKey, MachineInfo, Security};
+use web_telemetry::{AccessKey, MachineInfo, Security, presets::Snapshot};
 
 use crate::mk_static;
 use crate::wifi_store::WifiStore;
@@ -188,14 +188,20 @@ pub fn start(
         info!("Control code: {}", text);
     }
 
+    let stored = critical_section::with(|cs| STORED.borrow(cs).get());
+    let storage = web_telemetry::Storage {
+        save_limits: Some(save_limits),
+        save_snapshot: Some(save_snapshot),
+        presets: stored.0,
+        last: stored.1,
+    };
     let security = Security {
         key,
         control_code: Some(code),
         random: fill_random,
         change_code: if fixed_control_code().is_some() { None } else { Some(change_code) },
-        save_limits: Some(save_limits),
     };
-    web_telemetry::start(spawner, stack, motion, remote, info, HOSTNAME, security);
+    web_telemetry::start(spawner, stack, motion, remote, info, HOSTNAME, security, storage);
 }
 
 /// The WebSocket access key: `OSSM_WS_KEY` from the build, else the stored
@@ -658,6 +664,24 @@ fn change_code(code: &web_telemetry::ControlCode) -> Result<(), &'static str> {
     }
     info!("Control code changed by the controlling client");
     Ok(())
+}
+
+type Stored = ([Option<Snapshot>; web_telemetry::presets::SLOTS], Option<Snapshot>);
+
+/// Presets and the last settings read at start, see [`set_stored`]
+static STORED: critical_section::Mutex<core::cell::Cell<Stored>> =
+    critical_section::Mutex::new(core::cell::Cell::new(([None; web_telemetry::presets::SLOTS], None)));
+
+/// The presets and last settings read from the flash at start, before the
+/// motion core runs (reading is not safe later).
+pub fn set_stored(presets: [Option<Snapshot>; web_telemetry::presets::SLOTS], last: Option<Snapshot>) {
+    critical_section::with(|cs| STORED.borrow(cs).set((presets, last)));
+}
+
+/// Stores a preset or the last settings. Only called while the machine stands still.
+fn save_snapshot(slot: usize, data: Option<&[u8; web_telemetry::presets::RECORD_BYTES]>) -> Result<(), &'static str> {
+    let mut store = critical_section::with(|cs| CODE_STORE.borrow(cs).get()).ok_or("store_failed")?;
+    if store.save_snapshot(slot, data) { Ok(()) } else { Err("store_failed") }
 }
 
 /// Stores safety limits the controlling client set (`web_telemetry`'s

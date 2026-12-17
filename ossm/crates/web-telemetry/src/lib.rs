@@ -19,6 +19,8 @@ pub mod control;
 pub mod diagnostics;
 mod json;
 pub mod limits;
+pub mod persist;
+pub mod presets;
 pub mod mdns;
 pub mod secure;
 mod server;
@@ -29,6 +31,7 @@ use embassy_net::Stack;
 use log::info;
 use ossm::{MotionLimits, MotionObserver};
 type WebRemote = modes::RemoteHandle<modes::OssmMode>;
+pub use persist::Storage;
 pub use secure::AccessKey;
 
 /// Maximum number of simultaneously connected WebSocket clients.
@@ -58,9 +61,6 @@ pub struct Security {
     /// Stores a new control code chosen by the controlling client (`code`
     /// message). `None`: the code can not be changed.
     pub change_code: Option<fn(&ControlCode) -> Result<(), &'static str>>,
-    /// Stores changed safety limits (`limits` message), see [`limits`].
-    /// `None`: they apply until the next restart.
-    pub save_limits: Option<limits::SaveLimits>,
 }
 
 /// Machine information sent to clients when they connect.
@@ -88,6 +88,7 @@ impl MachineInfo {
 
 /// Start serving on `stack`. Spawns [`CONNECTIONS`] connection tasks, and
 /// answers mDNS queries for `<hostname>.local`.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     spawner: &Spawner,
     stack: Stack<'static>,
@@ -96,10 +97,11 @@ pub fn start(
     info: MachineInfo,
     hostname: &'static str,
     security: Security,
+    storage: persist::Storage,
 ) {
     control::init(security.control_code, security.change_code);
-    limits::init(security.save_limits);
-    spawner.must_spawn(limits::save_task(motion.clone(), remote));
+    persist::init(storage);
+    spawner.must_spawn(persist::persist_task(motion.clone(), remote));
     for id in 0..CONNECTIONS {
         spawner.must_spawn(server::connection_task(
             id,

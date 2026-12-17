@@ -214,6 +214,8 @@ pub fn state<const N: usize>(phase: EnginePhase, state: &PatternState, out: &mut
         Some(idx) => write!(out, "{}", idx),
         None => write!(out, "null"),
     };
+    // The pattern last played, or restored after a restart: what to show while idle
+    let _ = write!(out, r#","last":{}"#, crate::persist::last_pattern());
     let _ = write!(
         out,
         r#","depth":{:.3},"stroke":{:.3},"speed":{:.3},"sensation":{:.3}}}"#,
@@ -222,6 +224,24 @@ pub fn state<const N: usize>(phase: EnginePhase, state: &PatternState, out: &mut
     out.pop();
     tracking(&ossm::tracking::settings(), &ossm::tracking::status(), out);
     let _ = out.push('}');
+}
+
+/// Preset `slot`: its pattern, settings and Torque settings, or `"empty":true`.
+/// The Torque fields are named as in the `tracking` message.
+pub fn preset<const N: usize>(slot: usize, preset: &Option<crate::presets::Snapshot>, out: &mut heapless::String<N>) {
+    out.clear();
+    let Some(p) = preset else {
+        let _ = write!(out, r#"{{"type":"preset","slot":{},"empty":true}}"#, slot);
+        return;
+    };
+    let t = &p.tracking;
+    let _ = write!(
+        out,
+        r#"{{"type":"preset","slot":{},"pattern":{},"depth":{:.3},"stroke":{:.3},"speed":{:.3},"sensation":{:.3},"tracking":{{"output":{},"accel":{},"error":{},"give":{},"hold":{},"attempts":{},"gspeed":{},"rspeed":{},"rforce":"{}","after":"{}","creep":{},"detect":{}}}}}"#,
+        slot, p.pattern, p.depth, p.stroke, p.speed, p.sensation,
+        t.output_pct, t.acceleration_mm_s2, t.error_mm, t.give_mm, t.hold_ms, t.attempts,
+        t.give_speed_mm_s, t.retry_speed_mm_s, t.retry_force.name(), t.after.name(), t.creep_mm, t.detect_ms,
+    );
 }
 
 /// Torque settings and where it is in handling resistance. `speed` and
@@ -237,6 +257,26 @@ fn tracking<const N: usize>(cfg: &ossm::tracking::Settings, status: &ossm::track
         Some(mm) => write!(out, "{:.1}}}", mm),
         None => write!(out, "null}}"),
     };
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use crate::presets::Snapshot;
+    use ossm::tracking::{After, RetryForce, Settings};
+    use pattern_engine::PatternState;
+
+    #[test]
+    fn presets_fit_in_a_message() {
+        let mut out: heapless::String<448> = heapless::String::new();
+        super::preset(5, &None, &mut out);
+        assert_eq!(out.as_str(), r#"{"type":"preset","slot":5,"empty":true}"#);
+        let tracking = Settings { retry_force: RetryForce::Softer, after: After::Reverse, hold_ms: 5000, detect_ms: 1000, ..Settings::DEFAULT };
+        let state = PatternState { depth: 1.0, stroke: 1.0, speed: 1.0, sensation: -1.0 };
+        super::preset(5, &Some(Snapshot::new(15, &state, tracking)), &mut out);
+        assert!(out.ends_with(r#""creep":0,"detect":1000}}"#), "{out}");
+        assert!(out.starts_with(r#"{"type":"preset","slot":5,"pattern":15,"depth":1.000,"stroke":1.000,"speed":1.000,"sensation":-1.000,"tracking":{"output":100,"#), "{out}");
+        assert!(out.len() < 400, "{}", out.len());
+    }
 }
 
 #[cfg(test)]

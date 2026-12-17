@@ -49,6 +49,7 @@ label('theme','sun'); label('options','options');label('graphs','graphs');label(
 label('live','live','Live');label('preview','preview','Preview');label('stop','stop','Stop');
 $('pick').insertAdjacentHTML('afterbegin',ico('wave'));$('pick').insertAdjacentHTML('beforeend',ico('down'));
 label('debug','debug','Debug'+ico('arr'));
+label('presets','options','Presets');
 const fields=[['depth','Depth'],['stroke','Stroke'],['speed','Speed'],['sensation','Sensation']];
 for(const [id,title] of fields){
  $('faders').insertAdjacentHTML('beforeend','<div class="fader"><label class="row" for="'+id+'">'+ico(id)+'<span id="'+id+'Name">'+title+'</span><output id="'+id+'Val" for="'+id+'"></output></label><div class="range"><input type="range" id="'+id+'" min="'+(id==='sensation'?-100:0)+'" max="100" aria-label="'+title+'"></div></div>');
@@ -66,7 +67,7 @@ $("theme").onclick=()=>{
   root.classList.toggle("light"); renderTheme();
   try { localStorage.setItem("ossm-theme",root.classList.contains("light")?"light":"dark"); } catch {}
 };
-const titles={safety:"Safety limits",resistance:"Torque · Advanced",access:"Pair OSSM",debug:"Debug",graphs:"Motion graph",options:"Settings",firmware:"Firmware"};
+const titles={presets:"Presets",safety:"Safety limits",resistance:"Torque · Advanced",access:"Pair OSSM",debug:"Debug",graphs:"Motion graph",options:"Settings",firmware:"Firmware"};
 function openPanel(id) {
   $("heading").textContent=titles[id];
   for(const name of Object.keys(titles)) $(name+"Panel").hidden=id!==name;
@@ -77,6 +78,7 @@ function openPanel(id) {
   }
   if (id === "resistance") { $("trackingMessage").textContent=""; renderResistance(); }
   if (id === "safety") { safetyDraft = null; $("safetyMessage").textContent = ""; renderSafety(); }
+  if (id === "presets") { $("presetMessage").textContent = ""; renderPresets(); }
   $(id+"Panel").scrollTop=0;
   $("close").focus();
 }
@@ -254,6 +256,75 @@ function limitsReply(m) {
     if (m.reason === "store_failed") safetyDraft = null;
   }
   renderSafety();
+}
+
+// ---- Presets: six slots on the machine, see presets.rs ----
+// null: empty; undefined: not received (older firmware)
+S.presets = [];
+const presetsAllowed = () => S.control && S.connected && !ota.busy;
+function presetSummary(p) {
+  const pct = x => Math.round(x * 100) + "%";
+  const name = S.info.patterns.find(q => q.idx === p.pattern)?.name || "Pattern " + p.pattern;
+  return [name, "Speed " + pct(p.speed) + " · Depth " + pct(p.depth) + " · Stroke " + pct(p.stroke)];
+}
+function renderPresets() {
+  const supported = S.presets.some(p => p !== undefined);
+  $("presets").hidden = $("presetsOption").hidden = !supported;
+  if (!supported || !$("sheet").open || $("presetsPanel").hidden) return;
+  const allowed = presetsAllowed();
+  const rows = S.presets.map((p, slot) => {
+    const row = document.createElement("div");
+    row.className = "preset";
+    const text = document.createElement("div"), title = document.createElement("b"), small = document.createElement("small");
+    if (p) [title.textContent, small.textContent] = presetSummary(p).map((t, i) => i ? t : (slot + 1) + " · " + t);
+    else { title.textContent = (slot + 1) + " · Empty"; small.textContent = "Save what runs now"; }
+    text.append(title, small);
+    const button = (cls, label, action) => {
+      const b = document.createElement("button");
+      b.className = cls; b.textContent = label; b.disabled = !allowed; b.onclick = action;
+      b.setAttribute("aria-label", label + " preset " + (slot + 1));
+      return b;
+    };
+    row.append(text);
+    if (p) row.append(button("load", "Load", () => loadPreset(p)));
+    row.append(button("secondary", "Save", () => savePreset(slot)));
+    if (p) row.append(button("clear link", "Clear", () => {
+      if (!confirm("Clear preset " + (slot + 1) + "?")) return;
+      send({type: "preset", slot, clear: true});
+      presetAction = "Cleared.";
+    }));
+    if (!p) row.firstChild.style.gridColumn = "1/3";
+    return row;
+  });
+  $("presetList").replaceChildren(...rows);
+  if (!allowed) $("presetMessage").textContent = "Unlock controls to load or save presets.";
+  else if ($("presetMessage").textContent.startsWith("Unlock")) $("presetMessage").textContent = "";
+}
+function savePreset(slot) {
+  if (!presetsAllowed()) return;
+  if (S.presets[slot] && !confirm("Replace preset " + (slot + 1) + "?")) return;
+  const pattern = S.selected ?? settings().pattern;
+  send({type: "preset", slot, pattern});
+  presetAction = "Saved.";
+  $("presetMessage").textContent = "Saving…";
+}
+function loadPreset(p) {
+  if (!presetsAllowed() || !S.device) return;
+  // Sets the sliders and Torque; a running machine switches, a stopped one waits for Start
+  S.selected = p.pattern;
+  if (S.device.engine === "playing") send({type: "play", pattern: p.pattern});
+  send({type: "set", speed: p.speed, depth: p.depth, stroke: p.stroke, sensation: p.sensation});
+  if (p.tracking && S.tracking?.give != null) send({type: "tracking", ...p.tracking});
+  S.lastSet = Date.now();
+  Object.assign(S.device, {depth: Math.round(p.depth * 100), stroke: Math.round(p.stroke * 100),
+    speed: Math.round(p.speed * 100), sensation: Math.round(p.sensation * 100)});
+  $("presetMessage").textContent = S.device.engine === "playing" ? "Loaded." : "Loaded. Press Start to run it.";
+  renderControls(); recompute();
+}
+let presetAction = "Saved.";
+function presetReply(m) {
+  $("presetMessage").textContent = m.ok ? presetAction : {invalid: "Choose a pattern first.",
+    store_failed: "Saved until the next restart: it could not be stored."}[m.reason] || "Not saved.";
 }
 
 // The phase of the Torque pattern, for the chip above the graph
@@ -460,6 +531,7 @@ function renderControls(){
   label("firmware","firmware","Firmware"+(S.connected && /^\d+\.\d+\.\d+$/.test(S.info.firmware?.version)?" v"+S.info.firmware.version:"")+ico("arr"));
   renderPlayPause();
   renderSafety();
+  renderPresets();
   ota.render();
 }
 for(const mode of ["live","preview"]) $(mode).onclick=()=>{
@@ -764,6 +836,9 @@ function handle(m) {
       } catch {}
       S.info = m; $("stFw").textContent = `protocol ${m.protocol}`; renderControls(); recompute(true);
       S.authRetries = 3; authenticate();
+    } else if (m.type === "preset") {
+      if ("ok" in m) presetReply(m);
+      else { S.presets[m.slot] = m.empty ? null : m; renderPresets(); }
     } else if (m.type === "limits") {
       if ("ok" in m) limitsReply(m);
       else {
@@ -832,7 +907,7 @@ function handle(m) {
       const pct = x => Math.round(x * 100);
       S.device = {
         // Keep showing the last pattern while the engine is idle
-        pattern: m.pattern ?? (S.device ? S.device.pattern : 0),
+        pattern: m.pattern ?? m.last ?? (S.device ? S.device.pattern : 0),
         depth: pct(m.depth), stroke: pct(m.stroke), speed: pct(m.speed), sensation: pct(m.sensation),
         engine: m.engine,
       };

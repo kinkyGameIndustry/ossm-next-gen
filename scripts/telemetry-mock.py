@@ -55,6 +55,10 @@ TORQUE = {"since": None}
 # Safety limits (ossm::safety), fractions of the machine's maxima
 LIMITS = {"speed": 1.0, "depth": 1.0, "stroke": 1.0, "acceleration": 1.0}
 LIMITS_MIN = {"speed": 0.05, "depth": 0.1, "stroke": 0.05, "acceleration": 0.05}
+# Presets (web-telemetry presets.rs): None or a snapshot of STATE and TRACKING
+PRESETS = [None] * 6
+PRESETS_VERSION = [0]
+LAST_PATTERN = [0]
 STATE = {"engine": "playing", "pattern": 0, "depth": 0.8, "stroke": 0.6, "speed": 0.4, "sensation": 0.0}
 # Unlocks control, like the code the machine makes at first start (`--code`)
 CONTROL_CODE = "123456"
@@ -145,6 +149,21 @@ def handle_message(text: str, session: dict) -> list:
         CONTROLLER = None
         print("client released control")
         return [{"type": "control", "state": "released"}]
+    if kind == "preset":
+        slot = m.get("slot")
+        if not isinstance(slot, int) or not 0 <= slot < len(PRESETS):
+            return [{"type": "error", "message": "unknown message"}]
+        if m.get("clear") is True:
+            PRESETS[slot] = None
+        elif isinstance(m.get("pattern"), int):
+            if not 0 <= m["pattern"] < len(patterns()):
+                return [{"type": "preset", "ok": False, "reason": "invalid"}]
+            PRESETS[slot] = {"pattern": m["pattern"], **{k: STATE[k] for k in ("depth", "stroke", "speed", "sensation")},
+                             "tracking": dict(TRACKING)}
+        else:
+            return [{"type": "error", "message": "unknown message"}]
+        PRESETS_VERSION[0] += 1
+        return [{"type": "preset", "ok": True}]
     if kind == "limits":
         keys = [k for k in LIMITS if k in m]
         if not keys or not all(isinstance(m[k], (int, float)) and 0 <= m[k] <= 1 for k in keys):
@@ -350,6 +369,7 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
     tick = 0
     last_status = None
     last_limits = None
+    last_presets = None
     try:
         while not closer.done():
             update_homing()
@@ -362,13 +382,19 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 if key != last_status or tick % RATE_HZ == 0:
                     send(current)
                     last_status = key
+            if PRESETS_VERSION[0] != last_presets:
+                last_presets = PRESETS_VERSION[0]
+                for slot, preset in enumerate(PRESETS):
+                    send({"type": "preset", "slot": slot, **(preset or {"empty": True})})
             if LIMITS != last_limits:
                 send({"type": "limits", **LIMITS})
                 last_limits = dict(LIMITS)
             if tick % (RATE_HZ // 4) == 0:
                 # Like the firmware: no pattern while the engine is idle
                 active = STATE["engine"] in ("playing", "paused", "homing")
-                state = {**STATE, "pattern": STATE["pattern"] if active else None}
+                if active:
+                    LAST_PATTERN[0] = STATE["pattern"]
+                state = {**STATE, "pattern": STATE["pattern"] if active else None, "last": LAST_PATTERN[0]}
                 tracking = {**TRACKING, "speed": TRACKING["rspeed"], "stall": TRACKING["detect"], **resistance()}
                 send({"type": "state", "tracking": tracking, **state})
             if STATE["engine"] == "playing":
