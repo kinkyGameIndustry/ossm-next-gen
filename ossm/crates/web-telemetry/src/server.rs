@@ -895,7 +895,22 @@ async fn handle_message(
             preset_reply(replies, crate::persist::preset(slot, crate::persist::still(motion, remote))).await;
         }
         Command::Limits(update) => match crate::limits::change(update, motion, remote) {
-            Ok(()) => reply_surely(replies, r#"{"type":"limits","ok":true}"#).await,
+            Ok(()) => {
+                // The machine already keeps to a lower limit; also lower the
+                // settings, so `state` shows what it really does
+                let state = remote.status().pattern;
+                let limited = state.limited();
+                for (now, then, update) in [
+                    (state.speed, limited.speed, PatternUpdate::Speed(limited.speed)),
+                    (state.depth, limited.depth, PatternUpdate::Depth(limited.depth)),
+                    (state.stroke, limited.stroke, PatternUpdate::Stroke(limited.stroke)),
+                ] {
+                    if then < now {
+                        let _ = remote.send(update).await;
+                    }
+                }
+                reply_surely(replies, r#"{"type":"limits","ok":true}"#).await
+            }
             Err(reason) => {
                 let mut text: Reply = String::new();
                 let _ = write!(text, r#"{{"type":"limits","ok":false,"reason":"{}"}}"#, reason);
