@@ -420,10 +420,11 @@ fn torque_handles_resistance() {
             if i == torque || pattern.name == "None" {
                 continue;
             }
-            let reads = drive.reads.get();
             patterns.update(PatternUpdate::Speed(0.5)).unwrap();
             patterns.send(PatternEvent::Play(i));
             wait_for(EnginePhase::Playing(i)).await;
+            // Switched off before, the rod position was read for the live view
+            let reads = drive.reads.get();
             Timer::after_millis(500).await;
             assert_eq!(drive.reads.get(), reads, "{}", pattern.name);
             assert_eq!(drive.torque.get(), 1.0, "{}", pattern.name);

@@ -2,7 +2,9 @@
 //!
 //! Updated by the [`MotionController`](crate::MotionController): homing finds
 //! the machine's zero point, so positions are only meaningful while
-//! [`HomingStatus::Homed`]. Disabling the motor loses it again.
+//! [`HomingStatus::Homed`]. Disabling the motor loses it, unless the drive
+//! can tell it kept counting (see [`Board::kept_position_mm`](crate::Board::kept_position_mm)):
+//! then the next start continues from the same zero point without homing.
 
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -26,11 +28,14 @@ pub struct HomingInfo {
     pub count: u32,
     /// Duration of the last successful homing sequence (ms), 0 before the first.
     pub last_duration_ms: u32,
+    /// Starts since boot that kept the zero point instead of homing again.
+    pub kept: u32,
 }
 
 static STATUS: AtomicU8 = AtomicU8::new(HomingStatus::NotHomed as u8);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_DURATION_MS: AtomicU32 = AtomicU32::new(0);
+static KEPT: AtomicU32 = AtomicU32::new(0);
 
 /// The current homing progress.
 pub fn info() -> HomingInfo {
@@ -43,6 +48,7 @@ pub fn info() -> HomingInfo {
         },
         count: COUNT.load(Ordering::Relaxed),
         last_duration_ms: LAST_DURATION_MS.load(Ordering::Relaxed),
+        kept: KEPT.load(Ordering::Relaxed),
     }
 }
 
@@ -56,11 +62,17 @@ pub(crate) fn succeeded(duration_ms: u32) {
     STATUS.store(HomingStatus::Homed as u8, Ordering::Relaxed);
 }
 
+/// A start kept the zero point from the last homing.
+pub(crate) fn kept() {
+    KEPT.fetch_add(1, Ordering::Relaxed);
+    STATUS.store(HomingStatus::Homed as u8, Ordering::Relaxed);
+}
+
 pub(crate) fn failed() {
     STATUS.store(HomingStatus::Failed as u8, Ordering::Relaxed);
 }
 
-/// The motor was disabled: the zero point is no longer known. Keeps a failure.
+/// The zero point is no longer known. Keeps a failure.
 pub(crate) fn lost() {
     let _ = STATUS.compare_exchange(
         HomingStatus::Homed as u8,

@@ -281,7 +281,7 @@ def status(session: dict) -> dict:
     if engine == "idle" and HOMING["status"] == "homed":
         motor = "ready"
     return {"type": "status", "motor": motor, "homing": HOMING["status"],
-            "homingCount": HOMING["count"], "homingMs": HOMING["ms"], "fault": None,
+            "homingCount": HOMING["count"], "homingMs": HOMING["ms"], "homingKept": 0, "fault": None,
             "torque": 1.0, "uptime": int(time.monotonic() - START), "clients": CLIENTS,
             "control": "free" if CONTROLLER is None else "you" if CONTROLLER == session["id"] else "other"}
 

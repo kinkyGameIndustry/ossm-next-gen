@@ -73,6 +73,24 @@ impl<T: ModbusTransport, D> Motor57AIM<Modbus<T>, D> {
         self.write_register(RwRegister::ModbusEnable, 0).await
     }
 
+    /// Switch the driver output off (no force on the motor), but keep Modbus
+    /// control on. The motor keeps counting its position, and the Modbus
+    /// enable register shows it did not restart (it is 0 after power-up).
+    pub async fn release_driver(&mut self) -> Result<(), T::Error> {
+        self.write_register(RwRegister::DriverOutputEnable, 0).await
+    }
+
+    /// Switch the driver output on where the rod is now. The motor still
+    /// holds the target from before it was switched off; the rod may have
+    /// been moved by hand since, so the target first becomes the position,
+    /// else the rod would jump back.
+    pub async fn engage_driver(&mut self) -> Result<(), T::Error> {
+        self.write_register(RwRegister::ModbusEnable, 1).await?;
+        let position = self.read_absolute_position().await?;
+        self.set_absolute_position(position).await?;
+        self.write_register(RwRegister::DriverOutputEnable, 1).await
+    }
+
     /// Atomic 4-byte absolute position command (vendor function 0x7B).
     pub async fn set_absolute_position(&mut self, steps: i32) -> Result<(), T::Error> {
         let mut request = [0u8; 6];
@@ -244,12 +262,12 @@ impl<T: ModbusTransport, D: DelayNs> Motor for Motor57AIM<Modbus<T>, D> {
     }
 
     async fn enable(&mut self) -> Result<(), Self::Error> {
-        self.enable_driver().await?;
+        self.engage_driver().await?;
         self.configure_max_tracking().await
     }
 
     async fn disable(&mut self) -> Result<(), Self::Error> {
-        self.disable_driver().await
+        self.release_driver().await
     }
 
     async fn set_absolute_position(&mut self, steps: i32) -> Result<(), Self::Error> {
@@ -276,6 +294,16 @@ impl<T: ModbusTransport, D: DelayNs> Rs485Motor for Motor57AIM<Modbus<T>, D> {
 
     async fn read_current_amps(&mut self) -> Result<f32, Self::Error> {
         Motor57AIM::read_current_amps(self).await
+    }
+
+    async fn zero_kept(&mut self) -> Result<bool, Self::Error> {
+        let modbus = self.read_register(RwRegister::ModbusEnable as u16).await?;
+        let alarm = self.read_alarm_code().await?;
+        if modbus != 1 || alarm != 0 {
+            log::warn!("Motor restarted or alarmed (Modbus enable {}, alarm {}): homing again", modbus, alarm);
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     async fn tracking_limits(&mut self, limits: Option<(u16, u16)>) -> Result<(), Self::Error> {

@@ -88,6 +88,14 @@ pub trait Board {
     /// is computed from the step count.
     async fn position_mm(&mut self) -> Result<f64, Self::Error>;
 
+    /// After a [`disable`](Self::disable): the position (mm) when the drive
+    /// still knows the zero point found by the last homing, so a new start
+    /// needs no homing. `None` when it may have lost it (the drive restarted)
+    /// or cannot tell (the default).
+    async fn kept_position_mm(&mut self) -> Result<Option<f64>, Self::Error> {
+        Ok(None)
+    }
+
     /// Absolute position from the drive, plus an optional current sample.
     async fn feedback(&mut self, _current: bool) -> Result<Option<(f64, Option<f32>)>, Self::Error> {
         Ok(None)

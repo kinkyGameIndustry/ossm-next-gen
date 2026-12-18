@@ -137,11 +137,12 @@ pub fn status<const N: usize>(status: &Status, out: &mut heapless::String<N>) {
     };
     let _ = write!(
         out,
-        r#"{{"type":"status","motor":"{}","homing":"{}","homingCount":{},"homingMs":{},"fault":{},"torque":{:.2},"uptime":{},"clients":{},"control":"{}"}}"#,
+        r#"{{"type":"status","motor":"{}","homing":"{}","homingCount":{},"homingMs":{},"homingKept":{},"fault":{},"torque":{:.2},"uptime":{},"clients":{},"control":"{}"}}"#,
         motion_phase(status.motion.phase),
         homing,
         status.homing.count,
         status.homing.last_duration_ms,
+        status.homing.kept,
         fault,
         status.motion.torque,
         status.uptime_ms / 1000,

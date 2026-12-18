@@ -8,6 +8,12 @@ pub trait Rs485Motor: Motor {
         self.read_absolute_position().await
     }
     async fn read_current_amps(&mut self) -> Result<f32, Self::Error>;
+
+    /// True when the motor has not restarted since it was last enabled, so
+    /// its position still counts from the last homing. Default: unknown.
+    async fn zero_kept(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     async fn tracking_limits(&mut self, rpm_and_ramp: Option<(u16, u16)>) -> Result<(), Self::Error>;
 
     /// Set the motor's direction polarity in its running register.

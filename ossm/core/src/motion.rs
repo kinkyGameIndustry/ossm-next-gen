@@ -21,6 +21,13 @@ const BACKGROUND_SWAP_TICKS: u64 = 8;
 
 /// Below this velocity (mm/s) a finished move counts as standing still.
 const SETTLED_VELOCITY: f64 = 0.5;
+/// Switched off with the zero point kept, the rod position is read every
+/// update (one register read), and every this many updates the drive is also
+/// checked for a restart (500 ms at 100 updates per second)
+const HAND_CHECK_UPDATES: u64 = 50;
+/// Switched off, the rod may rest a little past the zero point (against the
+/// end stop homing found): still on the rail
+const KEPT_BELOW_ZERO_MM: f64 = 10.0;
 
 // Floor applied to velocity requests to prevent degenerate Ruckig inputs.
 const MIN_VELOCITY: f64 = 0.001;
@@ -141,6 +148,18 @@ pub struct MotionController<'a, B: Board> {
     // demonstrates that the mechanism can still travel freely.
     blocked_direction: Option<f64>,
     disable_pending: bool,
+    /// The next transition to `Disabled` keeps the zero point (a regular
+    /// disable of a homed motor)
+    keep_home: bool,
+    /// Disabled, and the drive may still know the zero point: checked when
+    /// enabled again
+    home_kept: bool,
+    /// Where the rod was when enabled with the zero point kept: the next
+    /// home starts from here instead of homing
+    kept_at: Option<f64>,
+    /// The shallowest position the move after homing may command: below 0
+    /// only when starting there with the zero point kept
+    post_home_floor: f64,
     /// The trajectory in `output` was planned in the background: sample it
     /// directly instead of through `ruckig.update`.
     following: bool,
@@ -214,6 +233,10 @@ impl<'a, B: Board> MotionController<'a, B> {
             stroke_origin: commanded_mm,
             blocked_direction: None,
             disable_pending: false,
+            keep_home: false,
+            home_kept: false,
+            kept_at: None,
+            post_home_floor: 0.0,
             following: false,
             pending: None,
             generation: 0,
@@ -303,7 +326,7 @@ impl<'a, B: Board> MotionController<'a, B> {
             return Ok(());
         }
         match (&self.state, cmd) {
-            (MotionState::Disabled, StateCommand::Enable) => match self.board.enable().await {
+            (MotionState::Disabled, StateCommand::Enable) => match self.enable_board().await {
                 Ok(()) => {
                     self.transition(MotionState::Enabled);
                     self.respond(StateResponse::Completed);
@@ -506,6 +529,9 @@ impl<'a, B: Board> MotionController<'a, B> {
         // never poll the drive in Ready, during homing, or for ordinary moves.
         let Some(target) = self.target.filter(|t| t.torque.is_some()) else {
             self.feedback = None;
+            if self.state == MotionState::Disabled && self.home_kept {
+                self.follow_by_hand().await;
+            }
             return self.tick().await;
         };
         // The extra current read costs a full RS485 transaction. Never put it
@@ -855,7 +881,7 @@ impl<'a, B: Board> MotionController<'a, B> {
                 .clamp(self.limits.min_position_mm, self.limits.max_position_mm);
         } else {
             mm = self.output.new_position[0]
-                .clamp(0.0,self.limits.max_position_mm); //Unclamped to move from home position to min
+                .clamp(self.post_home_floor, self.limits.max_position_mm); //Unclamped to move from home position to min
         }
 
         if let Err(e) = self.board.set_position(mm).await {
@@ -1117,6 +1143,14 @@ impl<'a, B: Board> MotionController<'a, B> {
     /// Run the homing sequence. Transitions to `Ready` on success, stays
     /// `Disabled` on failure.
     async fn home(&mut self) -> Result<(), B::Error> {
+        if let Some(start_mm) = self.kept_at.take() {
+            crate::homing::kept();
+            log::info!("Kept the zero point: starting at {:.1} mm without homing", start_mm);
+            self.start_after_home(start_mm);
+            // Stays where it is, unless shallower than the rail allows
+            self.input.target_position[0] = start_mm.clamp(self.limits.min_position_mm, self.limits.max_position_mm);
+            return Ok(());
+        }
         crate::homing::started();
         let started = embassy_time::Instant::now();
         if let Err(e) = self.board.home().await {
@@ -1165,7 +1199,74 @@ impl<'a, B: Board> MotionController<'a, B> {
 
         let duration_ms = started.elapsed().as_millis().min(u32::MAX as u64) as u32;
         crate::homing::succeeded(duration_ms);
+        self.start_after_home(start_mm);
+        Ok(())
+    }
 
+    /// Checks the kept zero point first: enabling changes what tells a
+    /// restarted drive.
+    async fn enable_board(&mut self) -> Result<(), B::Error> {
+        self.check_kept_home().await;
+        self.board.enable().await
+    }
+
+    /// After a disable that kept the zero point: whether the drive still
+    /// knows it, and where the rod is. Homing is needed again when the drive
+    /// restarted, cannot tell, or reports a position off the rail.
+    async fn check_kept_home(&mut self) {
+        self.kept_at = None;
+        if !core::mem::take(&mut self.home_kept) {
+            return;
+        }
+        match self.board.kept_position_mm().await {
+            Ok(Some(mm)) if (-KEPT_BELOW_ZERO_MM..=self.limits.max_position_mm).contains(&mm) => self.kept_at = Some(mm),
+            Ok(Some(mm)) => log::warn!("Rod at {:.1} mm, off the rail: homing again", mm),
+            Ok(None) => log::info!("The drive did not keep the zero point: homing again"),
+            Err(e) => log::warn!("Could not check the zero point ({:?}): homing again", e),
+        }
+        if self.kept_at.is_none() {
+            crate::homing::lost();
+        }
+    }
+
+    /// Switched off with the zero point kept: reports where the rod is, so a
+    /// live view follows it being moved by hand, as smoothly as when it moves. Stops (homing is needed
+    /// again) once the drive no longer knows the zero point.
+    async fn follow_by_hand(&mut self) {
+        if !self.channels.state_cmd.is_empty() {
+            return;
+        }
+        let read = if self.updates.is_multiple_of(HAND_CHECK_UPDATES) {
+            self.board.kept_position_mm().await
+        } else {
+            match self.board.feedback(false).await {
+                Ok(Some((mm, _))) => Ok(Some(mm)),
+                // No cheap read: wait for the next check
+                Ok(None) => return,
+                Err(e) => Err(e),
+            }
+        };
+        match read {
+            Ok(Some(mm)) => {
+                self.commanded_mm = mm;
+                self.publish_state();
+            }
+            Ok(None) => {
+                log::info!("The drive lost the zero point while switched off: the next start homes");
+                self.home_kept = false;
+                crate::homing::lost();
+            }
+            Err(e) => {
+                log::warn!("Could not read the switched-off drive ({:?}): the next start homes", e);
+                self.home_kept = false;
+                crate::homing::lost();
+            }
+        }
+    }
+
+    /// Moves slowly from `start_mm` to the shallow end, as after homing.
+    fn start_after_home(&mut self, start_mm: f64) {
+        self.post_home_floor = start_mm.min(0.0);
         self.input.control_interface = ControlInterface::Position;
         self.input.current_position[0] = start_mm;
         self.input.target_position[0] = self.limits.min_position_mm;
@@ -1175,9 +1276,10 @@ impl<'a, B: Board> MotionController<'a, B> {
         self.input.minimum_duration = None;
         self.input.max_velocity[0] = 5.0;
         self.ruckig.reset();
+        // Plan anew from the start, not from where an earlier move had got to
+        self.output.time = 0.0;
 
         self.transition(MotionState::PostHome);
-        Ok(())
     }
 
     /// Retry an unacknowledged disable before processing any more commands.
@@ -1186,6 +1288,8 @@ impl<'a, B: Board> MotionController<'a, B> {
             log::error!("Board disable failed: {:?}", e);
             self.disable_pending = true;
             crate::fault::raise(crate::fault::Fault::MotorUnresponsive);
+        } else {
+            self.keep_home = crate::homing::info().status == crate::homing::HomingStatus::Homed;
         }
         self.input.control_interface = ControlInterface::Position;
         self.target = None;
@@ -1562,7 +1666,11 @@ impl<'a, B: Board> MotionController<'a, B> {
             self.recovery = None;
             self.cycle = None;
             self.blocked_direction = None;
-            crate::homing::lost();
+            self.kept_at = None;
+            self.home_kept = core::mem::take(&mut self.keep_home);
+            if !self.home_kept {
+                crate::homing::lost();
+            }
         }
         self.publish_state();
         self.channels.motion_state.publish_phase(self.phase());

@@ -433,15 +433,16 @@ The machine. Sent when the motor phase, calibration, a fault, the number of clie
 changes (checked 10 times per second), and at least once per second.
 
 ```json
-{"type":"status","motor":"moving","homing":"homed","homingCount":1,"homingMs":4210,"fault":null,"torque":1.00,"uptime":754,"clients":2,"control":"other"}
+{"type":"status","motor":"moving","homing":"homed","homingCount":1,"homingMs":4210,"homingKept":0,"fault":null,"torque":1.00,"uptime":754,"clients":2,"control":"other"}
 ```
 
 | Field         | Description |
 |---------------|-------------|
 | `motor`       | `disabled` (off), `enabled`, `ready`, `moving`, `stopping` or `paused` |
-| `homing`      | Calibration: `not_homed`, `homing`, `homed` or `failed`. Positions are only meaningful while `homed`; switching the motor off (Stop) loses it, the next Play homes again |
+| `homing`      | Calibration: `not_homed`, `homing`, `homed` or `failed`. Positions are only meaningful while `homed`; Stop switches the motor output off but keeps it while the motor keeps counting, so the next Play starts without homing. While switched off like this, `motion` keeps reporting where the rod is (moved by hand), 100 times per second. After a restart or a power cut it homes again |
 | `homingCount` | Successful homing runs since the start |
 | `homingMs`    | Duration of the last successful homing run (ms) |
+| `homingKept`  | Starts since boot that kept the zero point after a Stop, instead of homing again |
 | `minPosition`, `maxPosition` | Only once homing measured the rail (both ends): the usable range in mm, 15 mm from each end. Replaces the range from `hello` |
 | `fault`       | `null`, or a fault that needs a restart: `motor_unresponsive`, `motor_power_cycle`, `board_setup`, `tracking`. After a fault at start-up (e.g. the motor's power is off) the machine still joins the WiFi, so the fault can be read here and firmware installed |
 | `torque`      | The motor's torque limit, 0..1 |

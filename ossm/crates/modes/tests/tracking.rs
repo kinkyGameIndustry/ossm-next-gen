@@ -115,8 +115,10 @@ fn torque_yields_reverses_and_respects_stop() {
             patterns.update(PatternUpdate::Speed(0.8)).unwrap();
             patterns.send(PatternEvent::Play(i));
             wait_for(EnginePhase::Playing(i)).await;
+            // Switched off before, the rod position was read for the live view
+            let reads = drive.reads.get();
             Timer::after_millis(800).await;
-            assert_eq!(drive.reads.get(), 0, "{}", pattern.name);
+            assert_eq!(drive.reads.get(), reads, "{}", pattern.name);
             if pattern.name != "None" {
                 assert_eq!(drive.torque.get(), 1.0, "{}", pattern.name);
             }
