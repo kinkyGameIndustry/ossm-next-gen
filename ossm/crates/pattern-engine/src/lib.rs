@@ -54,7 +54,6 @@ use crate::patterns::{
     StopNGo,
     Stutter,
     TeasingPounding,
-    Torque
 };
 
 // To add a new pattern:
@@ -82,6 +81,5 @@ define_patterns! {
     StopNGo(StopNGo),
     Stutter(Stutter),
     TeasingPounding(TeasingPounding),
-    Torque(Torque),
     None(NonePattern),
 }

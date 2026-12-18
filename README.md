@@ -144,7 +144,13 @@ two firmware slots, which only a USB flash can write. After that,
 | 11 | Stop'n'Go | Stops after a series of strokes. Sensation: the delay |
 | 12 | Stutter | Stutters in and out. Sensation: number of steps and jerk |
 | 13 | Teasing Pounding | Alternating strokes. Sensation: speed ratio of in and out |
-| 14 | Torque | Sensation limits output. Speed and acceleration scale with the available output. On RS485 a blocked stroke reverses early. |
+| 14 | None | Holds still |
+
+**Torque** (from 2.4.0) is a switch for every pattern instead of a pattern of its own. On, every
+move is limited to the Force output, speed and acceleration scale with it, and on RS485 the
+machine gives way, holds and retries when it meets resistance (see
+[Position feedback and recovery](docs/websocket-telemetry.md#position-feedback-and-recovery)).
+The old Torque pattern is Simple Stroke with Torque on.
 
 Try them without a machine in the [web simulator](https://web-tools.ossm.rs/simulator) or in the
 viewer's *Preview* tab.

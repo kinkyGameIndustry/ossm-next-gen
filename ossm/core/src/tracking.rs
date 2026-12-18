@@ -14,17 +14,57 @@
 //! Blocked again, the cycle repeats until [`Settings::attempts`] retries are
 //! used, then [`After`] decides. Passing ends the cycle.
 use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::signal::Signal;
 use num_traits::float::Float;
 
-/// Initial Torque tuning, expressed as fractions of machine limits. Scale
+/// Torque tuning, expressed as fractions of machine limits. Scale
 /// acceleration with available output and speed with its square root so
-/// v²/(2a) stays roughly constant. This is not a measured force model.
+/// v²/(2a) stays roughly constant. This is not a measured force model: at
+/// full output the 57AIM can accelerate the rod several times faster than
+/// the 40% acceleration ceiling.
 pub(crate) fn motion_caps(output: f64) -> (f64, f64) {
     // Match whole slider percentages even after a round trip through f32.
-    let speed_pct = Float::floor(50.0 * Float::sqrt(output) + 1e-5);
-    (speed_pct / 100.0, 0.10 * output)
+    let speed_pct = Float::floor(100.0 * Float::sqrt(output) + 1e-5);
+    (speed_pct / 100.0, 0.40 * output)
+}
+
+/// Updates of commanded positions a measured position may lag behind
+/// without counting as a following error. The drive reports where it was a
+/// Modbus round trip ago and its own loop trails the command, so at speed
+/// the measured position trails by a distance that grows with speed.
+pub(crate) const LAG_UPDATES: usize = 5;
+
+/// The last commanded positions, to measure the following error against
+/// the nearest of them instead of only the newest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Trail {
+    commands: [f64; LAG_UPDATES],
+    next: usize,
+}
+
+impl Trail {
+    pub fn new(mm: f64) -> Self {
+        Self { commands: [mm; LAG_UPDATES], next: 0 }
+    }
+
+    pub fn newest(&self) -> f64 {
+        self.commands[(self.next + LAG_UPDATES - 1) % LAG_UPDATES]
+    }
+
+    pub fn push(&mut self, mm: f64) {
+        self.commands[self.next] = mm;
+        self.next = (self.next + 1) % LAG_UPDATES;
+    }
+
+    /// Commanded minus measured, zero while the measured position lies
+    /// within the recent commands.
+    pub fn error(&self, actual: f64) -> f64 {
+        let lo = self.commands.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = self.commands.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        actual.clamp(lo, hi) - actual
+    }
 }
 
 /// Output of a retry, relative to the Force setting.
@@ -190,12 +230,52 @@ pub fn settings() -> Settings {
     SETTINGS.lock(Cell::get)
 }
 
+/// Torque on or off, for every pattern. On, each move gets the output
+/// ceiling (`output_pct`) and handles resistance with these settings.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Raised when Torque is switched, so a running pattern starts over with it
+static TOGGLED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Whether patterns move with Torque.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Switches Torque on or off. True when it changed.
+pub fn set_enabled(on: bool) -> bool {
+    let changed = ENABLED.swap(on, Ordering::Relaxed) != on;
+    if changed {
+        TOGGLED.signal(());
+    }
+    changed
+}
+
+/// Waits until Torque is switched.
+pub async fn toggled() {
+    TOGGLED.wait().await
+}
+
+/// Forgets a switch made before now.
+pub fn clear_toggled() {
+    TOGGLED.reset();
+}
+
 pub fn configure(settings: Settings) -> bool {
     if !settings.valid() {
         return false;
     }
     SETTINGS.lock(|cell| cell.set(settings));
+    CHANGED.signal(());
     true
+}
+
+/// Raised when the settings change, so a Torque move in progress is planned
+/// again with them (a lower output slows it down at once)
+static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Waits until the settings change.
+pub async fn changed() {
+    CHANGED.wait().await
 }
 
 /// Where Torque is in its handling of resistance.
@@ -516,11 +596,11 @@ mod tests {
 
     #[test]
     fn torque_caps_scale_with_output() {
-        let cases = [(0, 0), (5, 11), (10, 15), (25, 25), (40, 31), (50, 35), (75, 43), (100, 50)];
+        let cases = [(0, 0), (5, 22), (10, 31), (25, 50), (40, 63), (50, 70), (75, 86), (100, 100)];
         for (pct, speed) in cases {
             let (v, a) = motion_caps(f64::from(pct) / 100.0);
             assert_eq!(v, f64::from(speed) / 100.0);
-            assert!((a - f64::from(pct) / 1000.0).abs() < 1e-10);
+            assert!((a - f64::from(pct) * 0.004).abs() < 1e-10);
         }
         let mut last = (0.0, 0.0);
         for sensation in -100..=100 {
@@ -528,6 +608,32 @@ mod tests {
             assert!(caps.0 >= last.0 && caps.1 >= last.1);
             last = caps;
         }
+    }
+
+    #[test]
+    fn trail_tolerates_lag_but_not_a_block() {
+        let mut t = Trail::new(50.0);
+        assert_eq!(t.error(50.0), 0.0);
+        // Moving up 4 mm per update, the drive reports two updates late
+        for i in 1..=20 {
+            t.push(50.0 + 4.0 * f64::from(i));
+            let actual = 50.0 + 4.0 * f64::from((i - 2).max(0));
+            assert_eq!(t.error(actual), 0.0, "update {i}");
+        }
+        assert_eq!(t.newest(), 130.0);
+        // Blocked at 120 mm: the error grows once every recent command passed it
+        let mut errors = [0.0; 6];
+        for (i, e) in errors.iter_mut().enumerate() {
+            t.push(134.0 + 4.0 * i as f64);
+            *e = t.error(120.0);
+        }
+        assert_eq!(errors, [0.0, 2.0, 6.0, 10.0, 14.0, 18.0]);
+        // Behind going down is a negative error
+        let mut t = Trail::new(100.0);
+        for i in 1..=10 { t.push(100.0 - 3.0 * f64::from(i)); }
+        assert_eq!(t.error(80.0), 0.0);
+        assert_eq!(t.error(90.0), -8.0);
+        assert_eq!(t.error(60.0), 10.0);
     }
 
     #[test]

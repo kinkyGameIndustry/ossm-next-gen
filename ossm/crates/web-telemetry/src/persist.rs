@@ -3,7 +3,7 @@
 //! Writing the flash pauses the motion core for tens of milliseconds, so it
 //! only happens while the machine stands still. A change made while it runs
 //! is kept in memory and stored once it stops. The last settings (depth,
-//! stroke, sensation, pattern, Torque) are stored once they stayed the same
+//! stroke, sensation, pattern, Torque on or off and its settings) are stored once they stayed the same
 //! for a while with the machine still, so a slider being dragged does not
 //! wear the flash.
 
@@ -64,6 +64,7 @@ pub(crate) fn init(storage: Storage) {
         LAST_PATTERN.store(last.pattern, Ordering::Relaxed);
         // Before the first move; the pattern state follows once the mode runs
         ossm::tracking::configure(last.tracking);
+        ossm::tracking::set_enabled(last.torque);
     }
 }
 
@@ -155,7 +156,7 @@ pub(crate) async fn persist_task(motion: MotionObserver, remote: &'static WebRem
             }
         }
         // Not the speed: a restart always starts from 0
-        let current = Snapshot::new(last_pattern(), &status.pattern, ossm::tracking::settings());
+        let current = Snapshot::new(last_pattern(), &status.pattern, ossm::tracking::enabled(), ossm::tracking::settings());
         let same = |a: &Snapshot, b: &Snapshot| Snapshot { speed: 0.0, ..*a }.to_bytes() == Snapshot { speed: 0.0, ..*b }.to_bytes();
         if stored_last.is_some_and(|last| same(&last, &current)) {
             seen = None;

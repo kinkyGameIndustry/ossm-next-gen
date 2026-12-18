@@ -28,7 +28,7 @@ const REMOTE_PACKETS: &str = include_str!("vectors/remote_to_ossm.txt");
 
 /// The remote's own copy of the pattern list (`T_PATTERN_OPTIONS` in its
 /// `src/language.h`): must be the engine's list, as the remote selects by index.
-const REMOTE_PATTERN_OPTIONS: [&str; 16] = [
+const REMOTE_PATTERN_OPTIONS: [&str; 15] = [
     "Simple Stroke",
     "Deeper",
     "Half'n'Half",
@@ -43,7 +43,6 @@ const REMOTE_PATTERN_OPTIONS: [&str; 16] = [
     "Stop'n'Go",
     "Stutter",
     "Teasing Pounding",
-    "Torque",
     "None",
 ];
 
@@ -174,11 +173,11 @@ fn what_the_machine_sends() {
     let heartbeat = M5Packet::heartbeat(&CONFIG, 0);
     let on = M5Packet::ack(M5Command::On);
     let off = M5Packet::ack(M5Command::Off);
-    // Knot is on the original roller (7), Torque is not (0)
+    // Knot is on the original roller (7), None is not (0)
     let heartbeat_knot = M5Packet::heartbeat(&CONFIG, 7);
-    let heartbeat_torque = M5Packet::heartbeat(&CONFIG, 14);
+    let heartbeat_none = M5Packet::heartbeat(&CONFIG, 14);
     assert_eq!(heartbeat_knot.pattern, 7.0);
-    assert_eq!(heartbeat_torque.pattern, 0.0);
+    assert_eq!(heartbeat_none.pattern, 0.0);
 
     let vectors = [
         ("heartbeat", heartbeat),
@@ -350,7 +349,7 @@ fn session() {
         assert_eq!(link.current_pattern(), 14);
         assert!(!matches!(m5.status().engine, EnginePhase::Playing(_)));
 
-        // Start: plays the selected pattern (Torque) and acks
+        // Start: plays the selected pattern (None) and acks
         assert_eq!(send("on").await, Some(M5Command::On));
         wait(EnginePhase::Playing(14)).await;
         // Another pattern while playing switches at once

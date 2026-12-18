@@ -238,8 +238,8 @@ pub fn preset<const N: usize>(slot: usize, preset: &Option<crate::presets::Snaps
     let t = &p.tracking;
     let _ = write!(
         out,
-        r#"{{"type":"preset","slot":{},"pattern":{},"depth":{:.3},"stroke":{:.3},"speed":{:.3},"sensation":{:.3},"tracking":{{"output":{},"accel":{},"error":{},"give":{},"hold":{},"attempts":{},"gspeed":{},"rspeed":{},"rforce":"{}","after":"{}","creep":{},"detect":{}}}}}"#,
-        slot, p.pattern, p.depth, p.stroke, p.speed, p.sensation,
+        r#"{{"type":"preset","slot":{},"pattern":{},"depth":{:.3},"stroke":{:.3},"speed":{:.3},"sensation":{:.3},"torque":{},"tracking":{{"output":{},"accel":{},"error":{},"give":{},"hold":{},"attempts":{},"gspeed":{},"rspeed":{},"rforce":"{}","after":"{}","creep":{},"detect":{}}}}}"#,
+        slot, p.pattern, p.depth, p.stroke, p.speed, p.sensation, p.torque,
         t.output_pct, t.acceleration_mm_s2, t.error_mm, t.give_mm, t.hold_ms, t.attempts,
         t.give_speed_mm_s, t.retry_speed_mm_s, t.retry_force.name(), t.after.name(), t.creep_mm, t.detect_ms,
     );
@@ -249,8 +249,8 @@ pub fn preset<const N: usize>(slot: usize, preset: &Option<crate::presets::Snaps
 /// `stall` repeat `rspeed` and `detect` for older clients.
 fn tracking<const N: usize>(cfg: &ossm::tracking::Settings, status: &ossm::tracking::Status, out: &mut heapless::String<N>) {
     let _ = write!(out,
-        r#","tracking":{{"output":{},"speed":{},"accel":{},"error":{},"stall":{},"give":{},"hold":{},"attempts":{},"gspeed":{},"rspeed":{},"rforce":"{}","after":"{}","creep":{},"detect":{},"phase":"{}","attempt":{},"limit":"#,
-        cfg.output_pct, cfg.retry_speed_mm_s, cfg.acceleration_mm_s2, cfg.error_mm, cfg.detect_ms,
+        r#","tracking":{{"on":{},"output":{},"speed":{},"accel":{},"error":{},"stall":{},"give":{},"hold":{},"attempts":{},"gspeed":{},"rspeed":{},"rforce":"{}","after":"{}","creep":{},"detect":{},"phase":"{}","attempt":{},"limit":"#,
+        ossm::tracking::enabled(), cfg.output_pct, cfg.retry_speed_mm_s, cfg.acceleration_mm_s2, cfg.error_mm, cfg.detect_ms,
         cfg.give_mm, cfg.hold_ms, cfg.attempts, cfg.give_speed_mm_s, cfg.retry_speed_mm_s,
         cfg.retry_force.name(), cfg.after.name(), cfg.creep_mm, cfg.detect_ms,
         status.phase.name(), status.attempt);
@@ -273,9 +273,9 @@ mod preset_tests {
         assert_eq!(out.as_str(), r#"{"type":"preset","slot":5,"empty":true}"#);
         let tracking = Settings { retry_force: RetryForce::Softer, after: After::Reverse, hold_ms: 5000, detect_ms: 1000, ..Settings::DEFAULT };
         let state = PatternState { depth: 1.0, stroke: 1.0, speed: 1.0, sensation: -1.0 };
-        super::preset(5, &Some(Snapshot::new(15, &state, tracking)), &mut out);
+        super::preset(5, &Some(Snapshot::new(14, &state, true, tracking)), &mut out);
         assert!(out.ends_with(r#""creep":0,"detect":1000}}"#), "{out}");
-        assert!(out.starts_with(r#"{"type":"preset","slot":5,"pattern":15,"depth":1.000,"stroke":1.000,"speed":1.000,"sensation":-1.000,"tracking":{"output":100,"#), "{out}");
+        assert!(out.starts_with(r#"{"type":"preset","slot":5,"pattern":14,"depth":1.000,"stroke":1.000,"speed":1.000,"sensation":-1.000,"torque":true,"tracking":{"output":100,"#), "{out}");
         assert!(out.len() < 400, "{}", out.len());
     }
 }
@@ -293,7 +293,7 @@ mod tracking_tests {
         super::tracking(&cfg, &status, &mut out);
         out.push('}').unwrap();
         assert_eq!(&out[out.find(",\"tracking\"").unwrap()..],
-            r#","tracking":{"output":100,"speed":25,"accel":100,"error":6,"stall":300,"give":12,"hold":1000,"attempts":3,"gspeed":60,"rspeed":25,"rforce":"softer","after":"reverse","creep":0,"detect":300,"phase":"retry","attempt":2,"limit":123.4}}"#);
+            r#","tracking":{"on":false,"output":100,"speed":25,"accel":100,"error":6,"stall":300,"give":12,"hold":1000,"attempts":3,"gspeed":60,"rspeed":25,"rforce":"softer","after":"reverse","creep":0,"detect":300,"phase":"retry","attempt":2,"limit":123.4}}"#);
         // Room left for the largest values
         assert!(out.len() < 400, "{}", out.len());
         out.clear();

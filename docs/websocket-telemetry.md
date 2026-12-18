@@ -251,7 +251,7 @@ The screenshots show the simulator and an earlier Dutch version of the viewer.
 **Live** shows the machine, stroke range and the last ten seconds of motion. Unlock the
 controls to change the pattern or settings. Open **Debug** to inspect the machine status,
 peak velocity, acceleration and sample rate. The fourth slider is named after what
-Sensation does in the selected pattern, for example **Force** (Torque), **Steps** (Deeper),
+Sensation does in the selected pattern, for example **Steps** (Deeper),
 **Pause length** (Stop'n'Go). In Simple Stroke it has no effect and appears dimmed.
 
 ![Live mode](images/websocket-telemetry/1-live.png)
@@ -413,11 +413,12 @@ The pattern engine. Sent when it changes, and at least once per second.
 | `sensation` | -1..1, meaning depends on the pattern                                   |
 | `tracking`  | Torque settings and its handling of resistance, see below. Only on boards with position feedback |
 
-`tracking` holds the settings of the `tracking` message (see [Control](#control)) and where Torque
-is in handling resistance. A change of the phase or a setting is sent right away:
+`tracking` holds whether Torque is on (`on`, from version 2.4.0), the settings of the `tracking`
+message (see [Control](#control)) and where Torque is in handling resistance. A change of the
+switch, the phase or a setting is sent right away:
 
 ```json
-"tracking":{"output":100,"speed":25,"accel":100,"error":6,"stall":300,"give":12,"hold":1000,"attempts":3,"gspeed":60,"rspeed":25,"rforce":"same","after":"shorter","creep":0,"detect":300,"phase":"retry","attempt":2,"limit":null}
+"tracking":{"on":true,"output":100,"speed":25,"accel":100,"error":6,"stall":300,"give":12,"hold":1000,"attempts":3,"gspeed":60,"rspeed":25,"rforce":"same","after":"shorter","creep":0,"detect":300,"phase":"retry","attempt":2,"limit":null}
 ```
 
 | Field | Description |
@@ -522,6 +523,7 @@ can finish moving to and hold. See [manual control](../README.md#move-the-rod-wi
 | `{"type":"limits","speed":0.5,"depth":0.8,"stroke":0.6,"acceleration":0.3}` | Safety limits, any of them, see [Safety limits](#safety-limits). Answer: `{"type":"limits","ok":true}`, or `ok:false` with `reason` `invalid`, `moving` or `store_failed` |
 | `{"type":"move","position":0.42}` | Move to a position (fraction of the range, 0–1) and hold it: manual control. The position is kept within the set depth and stroke (`depth - stroke` to `depth`), the range patterns move in. Stops a pattern; homes first if needed. Uses the current speed (at least 2% of the max velocity). A new position replaces the target of the move in progress right away, so the machine follows a drag smoothly (at most 10 updates per second are passed on). `play` returns to a pattern, `pause` stops following. The state then shows `"engine":"manual"` |
 | `{"type":"set","speed":0.5,"depth":0.8,"stroke":0.4,"sensation":-0.2}` | Any of these: speed, depth, stroke 0..1, sensation -1..1 (same as in `state`) |
+| `{"type":"torque","on":true}` | Torque on or off, for every pattern (from version 2.4.0). A pattern that plays starts over with it; while paused, on Resume. Answer: `{"type":"torque","ok":true}`. Kept with the last settings |
 | `{"type":"tracking","give":12,"hold":1000,"after":"shorter"}` | Torque settings: any of the fields below, applied right away (also while moving) until the machine restarts. A field that is present must be valid, or nothing changes. The reply is `{"type":"tracking","ok":true}` or `ok:false`. The current settings are in `state.tracking`. Older clients may send `speed` for `rspeed` and `stall` for `detect` |
 | `{"type":"update","size":1624608,"sha256":"<64 hex digits>"}` | Announce a firmware update image, see [Firmware Updates](#firmware-updates). Answer: `{"type":"update","ok":true,"token":"<32 hex digits>"}`, or `ok:false` with `reason` `motor_on`, `too_large`, `unavailable` or `unconfirmed` |
 | `{"type":"code","code":"271828"}` | Change the control code to these 6 digits (kept across restarts). Not while moving. Answer: `{"type":"code","ok":true}` or `ok:false` with `reason` |
@@ -540,7 +542,7 @@ Settings of the `tracking` message (defaults = the viewer's "Balanced" profile):
 | `after` | `shorter`, `reverse`, `pause` | `shorter` | After the last retry: turn 5 mm before the blocked point from now on, reverse, or pause the pattern |
 | `creep` | 0–10 mm | 0 | With `shorter`: move the turn point this much further each stroke until the full stroke is back |
 | `detect` | 100–1000 ms | 300 | Time without progress that counts as blocked |
-| `output` | 5–100% | 100 | Motor output ceiling of Torque |
+| `output` | 5–100% | 100 | Force: the motor output of every move while Torque is on |
 | `accel` | 50–300 mm/s² | 100 | Acceleration while giving way, retrying and catching up |
 | `error` | 2–10 mm | 6 | Position error that starts the check for resistance |
 
@@ -580,19 +582,21 @@ still. In the viewer: **Settings → Safety limits**. The sliders in **Live** st
 ### Presets
 
 From version 2.3.0 the machine keeps six presets, so every phone and computer sees the same
-ones. A preset is a pattern with its depth, stroke, speed, sensation and Torque settings. The
+ones. A preset is a pattern with its depth, stroke, speed, sensation, Torque on or off (`torque`,
+from 2.4.0) and the Torque settings. The
 machine sends each slot once a client connects, and again when it changes:
 
 ```json
-{"type":"preset","slot":0,"pattern":3,"depth":0.800,"stroke":0.600,"speed":0.400,"sensation":0.000,"tracking":{"output":100,"accel":100,"error":6,"give":12,"hold":1000,"attempts":3,"gspeed":60,"rspeed":25,"rforce":"same","after":"shorter","creep":0,"detect":300}}
+{"type":"preset","slot":0,"pattern":3,"depth":0.800,"stroke":0.600,"speed":0.400,"sensation":0.000,"torque":true,"tracking":{"output":100,"accel":100,"error":6,"give":12,"hold":1000,"attempts":3,"gspeed":60,"rspeed":25,"rforce":"same","after":"shorter","creep":0,"detect":300}}
 {"type":"preset","slot":1,"empty":true}
 ```
 
-Loading is up to the client: `set` the values, send `tracking` with the `tracking` object, and
-choose the pattern. Loading never starts the machine. In the viewer: **Presets** in the footer.
+Loading is up to the client: `set` the values, send `torque` and `tracking` with the `tracking`
+object, and choose the pattern. Presets and last settings stored by 2.3 with the old Torque
+pattern become Simple Stroke with Torque on. Loading never starts the machine. In the viewer: **Presets** in the footer.
 
-The machine also keeps the **last settings** (depth, stroke, sensation, the pattern last played
-and the Torque settings) and applies them again after a restart. The speed is not kept: the
+The machine also keeps the **last settings** (depth, stroke, sensation, the pattern last played,
+Torque on or off and its settings) and applies them again after a restart. The speed is not kept: the
 machine never starts by itself and always starts from speed 0. `state` has the pattern last
 played (or restored) as `last`, also while idle.
 
@@ -628,27 +632,35 @@ ws.onmessage = (ev) => {
 
 ## Position feedback and recovery
 
-On the RS485 build, the Live viewer shows **When it meets resistance** below the sliders while
-Torque is selected, with the profiles Soft, Balanced (default), Firm and Persistent, and
-**Advanced** for all the settings of the `tracking` message. Profiles are presets of the viewer: it
-sends all their values. The settings apply live, only to the Torque pattern, until the OSSM
-restarts. Torque's output uses the lower of the Force slider and the `output` ceiling. Other
-patterns, manual control and homing are unaffected: they never read the encoder.
+From version 2.4.0 Torque is a switch for every pattern instead of a pattern of its own (the
+old Torque pattern is Simple Stroke with Torque on). On the RS485 build, the Live viewer shows
+**Torque** Off/On below the sliders, and while on **When it meets resistance**, with the
+profiles Soft, Balanced (default), Firm and Persistent, **Force** (the `output` setting) and
+**Advanced** for all the settings of the `tracking` message. Profiles are presets of the viewer:
+it sends all their values. The settings apply live. With Torque off, patterns, manual control and
+homing never read the encoder. Manual control (dragging) never uses Torque.
 
-For Torque, Sensation (Force) from −100% to +100% maps to 0–100% motor output.
-With effective output fraction `q` after the ceiling, the controller limits
-requested speed to `floor(50 × sqrt(q))` percent of machine speed. Normal
-acceleration is capped at `0.10 × q` of machine acceleration, with at least
+Switching Torque while a pattern plays starts the pattern over: a Torque move first brakes
+gently (with its own acceleration limit), then every move follows the new setting.
+
+With Force (output fraction) `q`, the controller limits
+requested speed to `floor(100 × sqrt(q))` percent of machine speed. Normal
+acceleration is capped at `0.40 × q` of machine acceleration, with at least
 100 ms to ramp up to that cap. The default machine limits give the following
-initial tuning values.
+values.
 
 | Effective output | Speed ceiling | Acceleration ceiling |
 | --- | --- | --- |
-| 25% | 25% | 750 mm/s² |
-| 40% | 31% | 1,200 mm/s² |
-| 50% | 35% | 1,500 mm/s² |
-| 75% | 43% | 2,250 mm/s² |
-| 100% | 50% | 3,000 mm/s² |
+| 25% | 50% | 3,000 mm/s² |
+| 40% | 63% | 4,800 mm/s² |
+| 50% | 70% | 6,000 mm/s² |
+| 75% | 86% | 9,000 mm/s² |
+| 100% | 100% | 12,000 mm/s² |
+
+The following error is measured against the last five commanded positions
+(50 ms), not only the newest: the drive reports its position a Modbus round
+trip late, so at speed the rod always trails the newest command. Resistance
+is detected 50 ms later than without this margin.
 
 These limits are estimates. Load and friction can still trigger recovery.
 When output drops mid-stroke, braking can temporarily use the previous ramp
@@ -690,7 +702,7 @@ under the recovery limits. If that is blocked too, or giving way is blocked, the
 direction: the motor switches off without a fault, and Start works again without a reboot. The
 same happens when a catch-up, give-way or retry takes much longer than its distance needs. Pause
 (also when the controlling app goes quiet) ends any phase at once and holds where the rod is;
-Resume continues the pattern. Stop, Home and leaving Torque during a phase switch the motor off.
+Resume continues the pattern. Stop, Home and switching Torque off during a phase end it.
 
 Invalid or out-of-range feedback and position discrepancies over 30 mm still
 latch a tracking fault. Communication failures report motor_unresponsive.

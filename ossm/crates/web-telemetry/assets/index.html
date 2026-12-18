@@ -175,6 +175,11 @@ progress{width:100%;accent-color:var(--purple)}
 .reshead .ico{width:17px;color:var(--quiet);transition:transform .2s}
 .res.closed .reshead .ico{transform:rotate(-90deg)}
 .res.closed .resbody{display:none}
+.res.off .reshead,.res.off .resbody{display:none}
+.torquebar{display:flex;align-items:center;gap:10px;padding:6px 6px 0 16px;font-size:14px;font-weight:650}
+.res.off .torquebar{padding-bottom:6px}
+.torquebar .seg{margin:0 0 0 auto;width:132px}
+.torquebar .seg button{min-height:32px}
 .resbody{padding:0 16px 4px}
 .seg{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:3px;background:var(--elev);border-radius:12px;padding:3px;margin:2px 0 6px}
 .seg button{min-height:38px;padding:0 2px;font-size:12.5px;font-weight:650;color:var(--quiet);border-radius:9px;letter-spacing:-.2px;white-space:normal;line-height:1.1}
@@ -264,7 +269,8 @@ progress{width:100%;accent-color:var(--purple)}
 </section>
 <label class="pick" id="pick"><span>Pattern</span><strong id="patternName">Simple Stroke</strong><select id="pattern" aria-label="Pattern"></select></label>
 <div class="faders" id="faders"></div>
-<section class="res" id="res" aria-label="When it meets resistance" hidden>
+<section class="res" id="res" aria-label="Torque" hidden>
+ <div class="torquebar"><span>Torque</span><div class="seg" id="torqueSeg" role="group" aria-label="Torque"><button data-v="off" aria-pressed="true">Off</button><button data-v="on" aria-pressed="false">On</button></div></div>
  <button class="reshead" id="resHead" aria-expanded="true" aria-controls="resBody">When it meets resistance<small id="resSummary"></small></button>
  <div class="resbody" id="resBody">
   <div class="seg" id="profiles" role="group" aria-label="Profile"></div>
@@ -301,7 +307,7 @@ progress{width:100%;accent-color:var(--purple)}
   <button class="secondary" data-panel="debug">Debug</button>
  </div>
  <div class="inside" id="resistancePanel" hidden>
-  <p>Fine-tuning for the four steps. Changing anything here switches the profile to Custom. Applies only to Torque, until the OSSM restarts.</p>
+  <p>Fine-tuning for the four steps. Changing anything here switches the profile to Custom. Applies to every pattern while Torque is on.</p>
   <h3>Give way</h3>
   <div id="advGive"></div>
   <h3>Retry</h3>

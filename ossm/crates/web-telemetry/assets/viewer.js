@@ -108,7 +108,7 @@ const RES_SLIDERS = {
   rspeed: {name: "Retry speed", min: 5, max: 60, value: v => v + " mm/s", box: "advRetry"},
   creep: {name: "Creep per stroke", hint: "with Shorter stroke", min: 0, max: 10, value: v => v ? v + " mm" : "off", box: "advAfter"},
   detect: {name: "React after", min: 100, max: 1000, step: 50, value: v => v + " ms", box: "advDetect"},
-  output: {name: "Motor output", min: 5, max: 100, value: v => v + "%", box: "advMotor"},
+  output: {name: "Force", min: 5, max: 100, value: v => v + "%", box: "resFaders"},
   accel: {name: "Recovery acceleration", min: 50, max: 300, step: 10, value: v => v + " mm/s²", box: "advMotor"},
   error: {name: "Position error", min: 2, max: 10, value: v => v + " mm", box: "advMotor"},
 };
@@ -163,21 +163,33 @@ $("resHead").onclick = () => {
   renderResistance();
 };
 $("advDone").onclick = () => $("sheet").close();
-const torqueSelected = () => {
-  const s = settings(), pattern = S.mode === "live" && S.control && S.selected != null ? S.selected : s.pattern;
-  return S.info.patterns.find(p => p.idx === pattern)?.name === "Torque";
+// Torque is a switch for every pattern (firmware 2.4): `on` in the tracking state
+const torqueOn = () => S.mode === "live" && !!S.tracking?.on;
+$("torqueSeg").onclick = e => {
+  const on = e.target.closest("button")?.dataset.v === "on";
+  if (!e.target.closest("button") || !resAllowed() || on === !!S.tracking.on) return;
+  S.tracking.on = on;
+  trackingEdit.values.on = on;
+  trackingEdit.at = Date.now();
+  send({type: "torque", on});
+  renderResistance(); renderControls(); recompute();
 };
 function renderResistance() {
-  const t = S.tracking, supported = t?.give != null;
-  const show = S.mode === "live" && supported && torqueSelected();
+  const t = S.tracking, supported = t?.give != null && t?.on != null;
+  const show = S.mode === "live" && supported;
   $("res").hidden = !show;
+  if (supported) {
+    $("res").classList.toggle("off", !t.on);
+    for (const b of $("torqueSeg").children) { b.setAttribute("aria-pressed", (b.dataset.v === "on") === !!t.on); b.disabled = !resAllowed(); }
+  }
   $("screen").classList.toggle("has-res", show);
   $("resistanceOption").hidden = !supported;
   if (!supported) return;
   const open = resChoice ? resChoice === "open" : resFits !== false;
   $("res").classList.toggle("closed", !open);
   $("resHead").setAttribute("aria-expanded", open);
-  if (show && !resChoice && resFits === null) requestAnimationFrame(() => {
+  // Whether the open card fits, once it shows (Torque on)
+  if (show && t.on && !resChoice && resFits === null) requestAnimationFrame(() => {
     if (resFits !== null || $("res").hidden) return;
     const screen = $("screen");
     resFits = screen.scrollHeight <= screen.clientHeight + 1;
@@ -264,7 +276,7 @@ S.presets = [];
 const presetsAllowed = () => S.control && S.connected && !ota.busy;
 function presetSummary(p) {
   const pct = x => Math.round(x * 100) + "%";
-  const name = S.info.patterns.find(q => q.idx === p.pattern)?.name || "Pattern " + p.pattern;
+  const name = (S.info.patterns.find(q => q.idx === p.pattern)?.name || "Pattern " + p.pattern) + (p.torque ? " · Torque" : "");
   return [name, "Speed " + pct(p.speed) + " · Depth " + pct(p.depth) + " · Stroke " + pct(p.stroke)];
 }
 function renderPresets() {
@@ -312,6 +324,10 @@ function loadPreset(p) {
   if (!presetsAllowed() || !S.device) return;
   // Sets the sliders and Torque; a running machine switches, a stopped one waits for Start
   S.selected = p.pattern;
+  if (p.torque != null && S.tracking?.on != null && p.torque !== !!S.tracking.on) {
+    send({type: "torque", on: p.torque});
+    S.tracking.on = p.torque;
+  }
   if (S.device.engine === "playing") send({type: "play", pattern: p.pattern});
   send({type: "set", speed: p.speed, depth: p.depth, stroke: p.stroke, sensation: p.sensation});
   if (p.tracking && S.tracking?.give != null) send({type: "tracking", ...p.tracking});
@@ -340,8 +356,8 @@ function phaseText(now = performance.now()) {
   }
 }
 function renderChip(now) {
-  const d = S.device, torque = S.info.patterns.find(p => p.idx === d?.pattern)?.name === "Torque";
-  const show = S.mode === "live" && S.connected && torque && d.engine === "playing" && !!S.tracking?.phase;
+  const d = S.device;
+  const show = S.mode === "live" && S.connected && torqueOn() && d?.engine === "playing" && !!S.tracking?.phase;
   const chip = $("chip");
   if (chip.hidden !== !show) chip.hidden = !show;
   if (!show) return false;
@@ -375,10 +391,10 @@ async function loadSim() {
 }
 // Mirror tracking::motion_caps for the slider and the local simulator.
 // The controller enforces the limit independently for every client.
-const torqueOutput = s => Math.min((s.sensation+100)/2, S.tracking?.output ?? 100);
-function speedLimit(s, pattern) {
-  if (S.info.patterns.find(p=>p.idx===pattern)?.name !== "Torque") return 100;
-  return Math.floor(50*Math.sqrt(torqueOutput(s)/100)+1e-5);
+// With Torque on, Force (the Torque output) limits the speed of every pattern
+function speedLimit() {
+  if (!torqueOn()) return 100;
+  return Math.floor(100*Math.sqrt((S.tracking.output ?? 100)/100)+1e-5);
 }
 // What the sensation slider (x = -100..100) does in each pattern, from
 // pattern-engine/src/patterns. scaled() mirrors PatternCtx::scale_sensation.
@@ -387,7 +403,6 @@ const steps = (min, max) => x => Math.max(1, Math.floor(scaled(x, min, max) + 1e
 const ratio = x => x > 0 ? "+" + x + "% · in faster" : x < 0 ? x + "% · out faster" : "0% · even";
 const NO_EFFECT = {name: "Sensation (no effect)", inert: true};
 const SENSATION = {
-  "Torque": {name: "Force", value: x => (x + 100) / 2 + "%"},
   "Deeper": {name: "Steps", value: steps(2, 22)},
   "Insist": {name: "Steps", value: steps(2, 22)},
   "Jackhammer": {name: "Steps", value: steps(2, 22)},
@@ -510,8 +525,6 @@ function renderControls(){
     if(k==="speed" && limit<100) value=input.value+"% · max. "+limit+"%";
     if((k==="depth" || k==="stroke") && cap(k)<100) value=input.value+"% · max. "+cap(k)+"%";
     if(k==="sensation" && feel.value) value=feel.value(s[k]);
-    // Torque: show the motor output when the tracking settings cap the force
-    if(k==="sensation" && limit<100 && torqueOutput(s)<(s[k]+100)/2) value+=" · output "+torqueOutput(s)+"%";
     if(S.units==="abs" && (k==="depth" || k==="stroke")){
       const percent=k==="depth"?s.depth:Math.min(s.depth,s.stroke);
       value=Math.round(percent*span()/100)+" mm"+(cap(k)<100?" · max. "+Math.round(cap(k)*span()/100)+" mm":"");
@@ -564,14 +577,6 @@ for (const k of SLIDERS) $(k).oninput = e => {
   const s = settings(), live = S.mode === "live";
   s[k] = value;
   if (live) sendSetting(k, value);
-  // A higher output should not revive a previously capped speed.
-  if (k === "sensation" && +$("speed").max < 100) {
-    const speed = Math.min(+$("speed").value, speedLimit(s, +$("pattern").value));
-    if (speed < s.speed) {
-      s.speed = speed;
-      if (live) sendSetting("speed", speed);
-    }
-  }
   renderControls(); recompute();
 };
 // ---- Control ----

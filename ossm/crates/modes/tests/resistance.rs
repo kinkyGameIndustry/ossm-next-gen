@@ -90,7 +90,10 @@ fn torque_handles_resistance() {
     let (runner, _, patterns) = Box::leak(Box::new(PatternEngine::new())).split();
     let mut engine = pin!(runner.run(&tx, AnyPattern::all_builtin(), embassy_time::Delay));
     let mut test = pin!(async {
-        let torque = pattern_list().iter().position(|p| p.name == "Torque").unwrap();
+        // Torque is a switch: Simple Stroke with Torque on is the old Torque
+        // pattern; Force is the Torque output (50% here)
+        let torque = pattern_list().iter().position(|p| p.name == "Simple Stroke").unwrap();
+        tracking::set_enabled(true);
         let sender = &patterns;
         let wait_for = |phase| async move {
             for _ in 0..500 {
@@ -111,6 +114,7 @@ fn torque_handles_resistance() {
             panic!("expected {wanted:?}, saw {:?}", tracking::status());
         };
         let configure = |settings: Settings| assert!(tracking::configure(settings));
+        const BASE: Settings = Settings { output_pct: 50, ..Settings::DEFAULT };
         // Default depth 0.5 and stroke 0.5: strokes between 0 and 110.5 mm
         let start = || async {
             patterns.update(PatternUpdate::Speed(0.2)).unwrap();
@@ -131,6 +135,7 @@ fn torque_handles_resistance() {
         // ---- Balanced (the defaults): give way 12 mm at 60 mm/s, hold 1 s,
         // three retries, then a shorter stroke.
         assert_eq!(tracking::settings(), Settings::DEFAULT);
+        configure(BASE);
         drive.wall.set(Some(60.0));
         start().await;
         let mut retries = 0;
@@ -183,7 +188,7 @@ fn torque_handles_resistance() {
 
         // ---- Creep: the turn point moves on each stroke until the full
         // stroke is back. Give 0 stays where pushed.
-        configure(Settings { give_mm: 0, hold_ms: 0, attempts: 1, creep_mm: 10, ..Settings::DEFAULT });
+        configure(Settings { give_mm: 0, hold_ms: 0, attempts: 1, creep_mm: 10, ..BASE });
         drive.wall.set(Some(60.0));
         start().await;
         wait_phase(Phase::Hold, 4000).await;
@@ -209,7 +214,7 @@ fn torque_handles_resistance() {
         stop().await;
 
         // ---- Inward resistance is handled the same way, mirrored.
-        configure(Settings { hold_ms: 200, attempts: 2, ..Settings::DEFAULT });
+        configure(Settings { hold_ms: 200, attempts: 2, ..BASE });
         start().await;
         while drive.actual.get() < 100.0 {
             Timer::after_millis(10).await;
@@ -240,7 +245,7 @@ fn torque_handles_resistance() {
 
         // ---- Reverse: no limit, the next stroke meets the obstacle again and
         // starts a new event.
-        configure(Settings { give_mm: 5, hold_ms: 0, attempts: 1, after: After::Reverse, ..Settings::DEFAULT });
+        configure(Settings { give_mm: 5, hold_ms: 0, attempts: 1, after: After::Reverse, ..BASE });
         drive.wall.set(Some(60.0));
         start().await;
         wait_phase(Phase::Retry, 4000).await;
@@ -257,7 +262,7 @@ fn torque_handles_resistance() {
         stop().await;
 
         // ---- Pause: the pattern pauses like the Pause button, Resume goes on.
-        configure(Settings { give_mm: 5, hold_ms: 0, attempts: 1, after: After::Pause, ..Settings::DEFAULT });
+        configure(Settings { give_mm: 5, hold_ms: 0, attempts: 1, after: After::Pause, ..BASE });
         drive.wall.set(Some(60.0));
         start().await;
         wait_for(EnginePhase::Paused(torque)).await;
@@ -282,7 +287,7 @@ fn torque_handles_resistance() {
 
         // ---- Retry force: softer is 70% of Force; build up steps from 50%
         // to Force and never above it, also when Force is lowered meanwhile.
-        configure(Settings { give_mm: 5, hold_ms: 0, attempts: 2, retry_force: RetryForce::Softer, ..Settings::DEFAULT });
+        configure(Settings { give_mm: 5, hold_ms: 0, attempts: 2, retry_force: RetryForce::Softer, ..BASE });
         drive.wall.set(Some(60.0));
         start().await;
         wait_phase(Phase::Retry, 4000).await;
@@ -298,7 +303,7 @@ fn torque_handles_resistance() {
             retry_speed_mm_s: 5,
             detect_ms: 1000,
             retry_force: RetryForce::Build,
-            ..Settings::DEFAULT
+            ..BASE
         });
         drive.wall.set(Some(100.0));
         start().await;
@@ -323,22 +328,23 @@ fn torque_handles_resistance() {
         stop().await;
 
         // Lower Force mid-retry: the output follows it down at once.
-        configure(Settings { give_mm: 5, hold_ms: 0, attempts: 1, retry_speed_mm_s: 5, detect_ms: 1000, ..Settings::DEFAULT });
+        let lower = Settings { give_mm: 5, hold_ms: 0, attempts: 1, retry_speed_mm_s: 5, detect_ms: 1000, ..BASE };
+        configure(lower);
         drive.wall.set(Some(100.0));
         start().await;
         wait_phase(Phase::Retry, 4000).await;
         assert_eq!(drive.torque.get(), 0.5);
-        patterns.update(PatternUpdate::Sensation(-0.5)).unwrap();
+        configure(Settings { output_pct: 25, ..lower });
         Timer::after_millis(150).await;
         assert_eq!(phase(), Phase::Retry);
         assert_eq!(drive.torque.get(), 0.25);
-        patterns.update(PatternUpdate::Sensation(0.5)).unwrap();
+        configure(Settings { output_pct: 75, ..lower });
         Timer::after_millis(150).await;
         assert_eq!(drive.torque.get(), 0.25);
         stop().await;
 
         // ---- Keep trying never gives up.
-        configure(Settings { give_mm: 3, hold_ms: 0, attempts: tracking::KEEP_TRYING, ..Settings::DEFAULT });
+        configure(Settings { give_mm: 3, hold_ms: 0, attempts: tracking::KEEP_TRYING, ..BASE });
         drive.wall.set(Some(60.0));
         start().await;
         while tracking::status().attempt < 8 {
@@ -349,7 +355,7 @@ fn torque_handles_resistance() {
         stop().await;
 
         // ---- Stop and Pause end any phase at once.
-        configure(Settings::DEFAULT);
+        configure(BASE);
         drive.wall.set(Some(60.0));
         start().await;
         wait_phase(Phase::Hold, 4000).await;
@@ -408,16 +414,60 @@ fn torque_handles_resistance() {
         // ---- Settings apply live, also mid-pattern.
         drive.wall.set(Some(60.0));
         start().await;
-        configure(Settings { give_mm: 20, ..Settings::DEFAULT });
+        configure(Settings { give_mm: 20, ..BASE });
         wait_phase(Phase::Hold, 4000).await;
         assert!((drive.actual.get() - 40.0).abs() < 0.3, "{}", drive.actual.get());
         stop().await;
 
-        // ---- Other patterns never read the encoder or limit the output,
-        // whatever the Torque settings.
+        // ---- Torque in another pattern: Half'n'Half meets the obstacle too
+        configure(BASE);
+        let half = pattern_list().iter().position(|p| p.name.starts_with("Half")).unwrap();
+        drive.wall.set(Some(60.0));
+        patterns.update(PatternUpdate::Speed(0.2)).unwrap();
+        patterns.send(PatternEvent::Play(half));
+        wait_for(EnginePhase::Playing(half)).await;
+        wait_phase(Phase::Give, 4000).await;
+        assert_eq!(drive.torque.get(), 0.5);
+        assert!((drive.actual.get() - 60.0).abs() < 1e-9);
+        stop().await;
+
+        // ---- Switched off while playing: the pattern starts over without
+        // Torque, full output, and goes through the obstacle point
+        drive.wall.set(None);
+        start().await;
+        Timer::after_millis(300).await;
+        assert_eq!(drive.torque.get(), 0.5);
+        tracking::set_enabled(false);
+        // Torque brakes gently first, then the pattern starts over
+        for _ in 0..300 {
+            if drive.torque.get() == 1.0 {
+                break;
+            }
+            Timer::after_millis(10).await;
+        }
+        assert_eq!(patterns.phase(), EnginePhase::Playing(torque));
+        assert_eq!(drive.torque.get(), 1.0);
+        let reads = drive.reads.get();
+        Timer::after_millis(300).await;
+        assert_eq!(drive.reads.get(), reads);
+        // And on again: Force applies from the restart
+        tracking::set_enabled(true);
+        for _ in 0..300 {
+            if drive.torque.get() == 0.5 {
+                break;
+            }
+            Timer::after_millis(10).await;
+        }
+        assert_eq!(drive.torque.get(), 0.5);
+        assert_eq!(patterns.phase(), EnginePhase::Playing(torque));
+        stop().await;
+
+        // ---- Torque off: patterns never read the encoder or limit the
+        // output, whatever the Torque settings.
+        tracking::set_enabled(false);
         configure(Settings { output_pct: 20, give_mm: 40, attempts: 1, after: After::Pause, ..Settings::DEFAULT });
         for (i, pattern) in pattern_list().iter().enumerate() {
-            if i == torque || pattern.name == "None" {
+            if pattern.name == "None" {
                 continue;
             }
             patterns.update(PatternUpdate::Speed(0.5)).unwrap();

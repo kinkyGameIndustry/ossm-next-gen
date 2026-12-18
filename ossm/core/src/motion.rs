@@ -125,6 +125,8 @@ pub struct MotionController<'a, B: Board> {
     update_interval_us: u64,
     /// The position last sent to the board (mm).
     commanded_mm: f64,
+    /// The last positions sent, see `tracking::Trail`.
+    trail: tracking::Trail,
     /// Plans slower than a control tick since the last report.
     slow_plans: u32,
     /// Slowest plan since the last report (µs).
@@ -221,6 +223,7 @@ impl<'a, B: Board> MotionController<'a, B> {
             updates: 0,
             update_interval_us: (update_interval_secs * 1_000_000.0) as u64,
             commanded_mm,
+            trail: tracking::Trail::new(commanded_mm),
             slow_plans: 0,
             slowest_plan_us: 0,
             plan_report_at: 0,
@@ -549,6 +552,13 @@ impl<'a, B: Board> MotionController<'a, B> {
         // Read every update, so changes apply right away.
         let cfg = tracking::settings();
         let error = self.commanded_mm - actual;
+        // Measured against the recent commands, so the drive's reporting
+        // delay is not taken for resistance at speed. A command set outside
+        // the planner (a recovery, a hold) starts a new trail.
+        if self.trail.newest() != self.commanded_mm {
+            self.trail = tracking::Trail::new(self.commanded_mm);
+        }
+        let lag_error = self.trail.error(actual);
         let min = self.limits.min_position_mm;
         let max = self.limits.max_position_mm;
         if !actual.is_finite() || actual < min - 2.0 || actual > max + 2.0 {
@@ -573,8 +583,8 @@ impl<'a, B: Board> MotionController<'a, B> {
         }
 
         let turning = self.blocked_direction.is_some();
-        if self.recovery.is_none() && (turning || error.abs() >= f64::from(cfg.error_mm)) {
-            if error.abs() > 30.0 {
+        if self.recovery.is_none() && (turning || lag_error.abs() >= f64::from(cfg.error_mm)) {
+            if lag_error.abs() > 30.0 {
                 self.drive_fault(crate::fault::Fault::Tracking).await;
                 return Ok(());
             }
@@ -889,6 +899,7 @@ impl<'a, B: Board> MotionController<'a, B> {
             return Err(e);
         }
         self.commanded_mm = mm;
+        self.trail.push(mm);
         self.output.pass_to_input(&mut self.input);
         self.publish_state();
 

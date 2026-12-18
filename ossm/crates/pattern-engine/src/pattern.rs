@@ -1,4 +1,4 @@
-use embassy_futures::select::{self, Either3};
+use embassy_futures::select::{self, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::watch::Receiver;
 use embassy_time::{Duration, Instant, Timer};
@@ -80,7 +80,7 @@ impl<'m, D: DelayNs> PatternCtx<'m, D> {
             position: NoPosition,
             speed_factor: 1.0,
             jerk_factor: 0.5,
-            torque: TorqueLimit::Fixed(None),
+            torque: None,
         }
     }
 
@@ -104,11 +104,6 @@ pub struct NoPosition;
 
 pub struct HasPosition(f64);
 
-#[derive(Clone, Copy)]
-enum TorqueLimit {
-    Fixed(Option<f64>),
-    Sensation,
-}
 
 /// Builder for a single motion command.
 ///
@@ -119,7 +114,9 @@ pub struct MotionBuilder<'a, 'm, D: DelayNs, P> {
     position: P,
     speed_factor: f64,
     jerk_factor: f64,
-    torque: TorqueLimit,
+    /// A fixed output fraction; `None`: full output, or the Torque output
+    /// while Torque is on
+    torque: Option<f64>,
 }
 
 impl<'a, 'm, D: DelayNs, P> MotionBuilder<'a, 'm, D, P> {
@@ -140,13 +137,7 @@ impl<'a, 'm, D: DelayNs, P> MotionBuilder<'a, 'm, D, P> {
 
     /// Set a fixed output fraction for the move.
     pub fn torque(mut self, factor: f64) -> Self {
-        self.torque = TorqueLimit::Fixed(Some(factor));
-        self
-    }
-
-    /// Recompute Torque output on live updates as well as each new stroke.
-    pub fn torque_from_sensation(mut self) -> Self {
-        self.torque = TorqueLimit::Sensation;
+        self.torque = Some(factor);
         self
     }
 }
@@ -197,13 +188,10 @@ impl<'a, 'm, D: DelayNs> MotionBuilder<'a, 'm, D, HasPosition> {
         let fraction = self.position.0.clamp(0.0, 1.0);
         let speed_factor = self.speed_factor;
         let jerk_factor = self.jerk_factor;
-        let command = |state: &PatternState| {
-            let torque = match self.torque {
-                TorqueLimit::Fixed(value) => value,
-                TorqueLimit::Sensation => Some(scale(state.sensation, MIN_SENSATION, MAX_SENSATION, 0.0, 1.0)),
-            };
-            compute_command(state, fraction, speed_factor, jerk_factor, torque)
-        };
+        // With Torque on, the motion controller caps the output at the
+        // Torque output and handles resistance; it starts over when switched
+        let torque = self.torque.or(ossm::tracking::enabled().then_some(1.0));
+        let command = |state: &PatternState| compute_command(state, fraction, speed_factor, jerk_factor, torque);
 
         let state = self.ctx.state();
         let cmd = command(&state);
@@ -221,15 +209,29 @@ impl<'a, 'm, D: DelayNs> MotionBuilder<'a, 'm, D, HasPosition> {
                 (Some(_), None) => Instant::now(),
                 (None, _) => Instant::MAX,
             };
-            match select::select3(
+            // A Torque move follows new Torque settings like a new state
+            let settings_changed = async {
+                if torque.is_some() {
+                    ossm::tracking::changed().await
+                } else {
+                    core::future::pending().await
+                }
+            };
+            match select::select4(
                 move_done.as_mut(),
                 self.ctx.state_receiver.changed(),
                 Timer::at(next_update),
+                settings_changed,
             )
             .await
             {
-                Either3::First(result) => return result,
-                Either3::Second(new_state) => {
+                Either4::First(result) => return result,
+                Either4::Fourth(()) => {
+                    if pending.is_none() {
+                        pending = Some(self.ctx.state());
+                    }
+                }
+                Either4::Second(new_state) => {
                     let now = Instant::now();
                     if last_update.is_none_or(|last| now >= last + INPUT_UPDATE_THROTTLE) {
                         let cmd = command(&new_state);
@@ -240,7 +242,7 @@ impl<'a, 'm, D: DelayNs> MotionBuilder<'a, 'm, D, HasPosition> {
                         pending = Some(new_state);
                     }
                 }
-                Either3::Third(()) => {
+                Either4::Third(()) => {
                     if let Some(state) = pending.take() {
                         let cmd = command(&state);
                         self.ctx.motion.update_motion(cmd);

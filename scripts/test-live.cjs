@@ -69,10 +69,12 @@ async function live(browser, fixed) {
   assert.equal(await page.inputValue("#pattern"), "1");
   await click("stop");
   await page.waitForSelector("#state:text('Stopped')");
-  // Torque: "When it meets resistance", only for Torque
-  assert(await page.isHidden("#res"));
-  await page.selectOption("#pattern",{label:"Torque"});
+  // Torque: a switch for every pattern, "When it meets resistance" while on
   await visible("res");
+  assert.equal(await page.getAttribute("#torqueSeg [data-v=off]","aria-pressed"),"true");
+  assert(await page.isHidden("#resHead"));
+  await page.locator("#torqueSeg [data-v=on]").tap();
+  await visible("resHead");
   // Collapsed on a small phone, so Start and Stop stay in view
   assert.equal(await page.getAttribute("#resHead","aria-expanded"),"false");
   assert(await page.isHidden("#profiles"));
@@ -122,7 +124,7 @@ async function live(browser, fixed) {
   // Kept by the machine, and the open card by this browser
   await page.reload();
   await visible("stop");
-  await page.selectOption("#pattern",{label:"Torque"});
+  assert.equal(await page.getAttribute("#torqueSeg [data-v=on]","aria-pressed"),"true");
   await visible("profiles");
   assert.equal(await text("resSummary"),"Custom");
   assert.equal(await text("r_giveVal"),"stay where pushed");
@@ -152,36 +154,29 @@ async function live(browser, fixed) {
   await click("stop");
   await page.waitForSelector("#state:text('Stopped')");
   assert(await page.isHidden("#chip"));
+  // With Torque on, Force (40%) limits the speed of every pattern
   const maxSpeed = () => page.getAttribute("#speed","max");
-  await page.selectOption("#pattern",{label:"Torque"});
-  assert.equal(await maxSpeed(),"31");
-  assert.match(await page.textContent("#speedVal"),/max. 31%/);
-  assert.match(await page.textContent("#sensationVal"),/output 40%/);
-  assert.equal(await page.textContent("#sensationName"),"Force");
-  assert.equal(await page.getAttribute("#sensation","aria-label"),"Force");
+  assert.equal(await maxSpeed(),"63");
+  assert.match(await page.textContent("#speedVal"),/max. 63%/);
+  assert.equal(await text("r_outputVal"),"40%");
   await page.selectOption("#pattern",{label:"Stop'n'Go"});
   assert.equal(await page.textContent("#sensationName"),"Pause length");
+  assert.equal(await maxSpeed(),"63");
   await page.selectOption("#pattern",{label:"Simple Stroke"});
-  assert.equal(await maxSpeed(),"100");
   assert.equal(await page.textContent("#sensationName"),"Sensation (no effect)");
   assert(await page.locator(".fader:has(#sensation)").evaluate(el=>el.classList.contains("inert")));
+  assert(!(await page.locator("#pattern option").allTextContents()).includes("Torque"));
+  // Off: the full speed, and the resistance settings out of the way
+  await page.locator("#torqueSeg [data-v=off]").tap();
+  assert.equal(await maxSpeed(),"100");
+  assert(await page.isHidden("#profiles"));
+  await page.waitForTimeout(900);
+  assert.equal(await page.getAttribute("#torqueSeg [data-v=off]","aria-pressed"),"true");
   await click("preview");
   await page.waitForFunction(() => /^\d/.test(document.querySelector("#stN").textContent));
-  await page.selectOption("#pattern",{label:"Torque"});
-  assert.equal(await maxSpeed(),"31");
   const sensation = value => page.locator("#sensation").evaluate((el,v)=>{
     el.value=v; el.dispatchEvent(new Event("input"));
   },value);
-  await sensation(-50);
-  assert.equal(await maxSpeed(),"25");
-  assert.equal(await page.textContent("#sensationVal"),"25%");
-  assert.equal(await page.inputValue("#speed"),"25");
-  await sensation(100);
-  assert.equal(await maxSpeed(),"31");
-  assert.equal(await page.inputValue("#speed"),"25");
-  await sensation(-100);
-  assert.equal(await maxSpeed(),"0");
-  assert(await page.isDisabled("#speed"));
   const shows = async (pattern, name, value) => {
     await page.selectOption("#pattern",{label:pattern});
     assert.equal(await page.textContent("#sensationName"),name);
@@ -193,8 +188,6 @@ async function live(browser, fixed) {
   await shows("Stop'n'Go","Pause length","7.5 s");
   await shows("Half'n'Half","In/out speed ratio","+50% · in faster");
   await shows("Knot","Knot position","70%");
-  await sensation(-100);
-  await shows("Torque","Force","0%");
   await page.selectOption("#pattern",{label:"Simple Stroke"});
   assert.equal(await maxSpeed(),"100");
   assert(await page.isEnabled("#speed"));
@@ -250,8 +243,8 @@ async function desktop(browser) {
   const low = await browser.newPage({viewport:{width:1280,height:720}});
   await low.goto(url+"#key="+key+"&code=234567");
   await low.waitForSelector("#stop:visible");
-  await low.selectOption("#pattern",{label:"Torque"});
   await low.waitForSelector("#res:visible");
+  await low.locator("#torqueSeg [data-v=on]").click();
   await low.waitForTimeout(100);
   assert.equal(await low.getAttribute("#resHead","aria-expanded"),"false");
   await low.close();
@@ -263,8 +256,8 @@ async function desktop(browser) {
   if (bundle) await page.route(url, route => route.fulfill({path:resolve(bundle),contentType:"text/html"}));
   await page.goto(url+"#key="+key+"&code=234567");
   await page.waitForSelector("#stop:visible");
-  await page.selectOption("#pattern",{label:"Torque"});
   await page.waitForSelector("#res:visible");
+  await page.waitForSelector("#torqueSeg [data-v=on][aria-pressed=true]");
   // Open by default on a tall screen, in the right column below the sliders
   await page.waitForSelector("#profiles:visible");
   const box = id => page.locator("#"+id).boundingBox();
@@ -278,6 +271,10 @@ async function desktop(browser) {
   await page.locator("#resistance").click();
   await page.waitForSelector("#resistancePanel:visible");
   if (process.env.SHOTS) await page.screenshot({path: resolve(process.env.SHOTS, "advanced-desktop.png")});
+  await page.locator("#close").click();
+  await page.locator("#torqueSeg [data-v=off]").click();
+  await page.waitForTimeout(900);
+  assert.equal(await page.getAttribute("#torqueSeg [data-v=off]","aria-pressed"),"true");
   assert.deepEqual(errors,[]);
   await page.close();
   console.log("Desktop layout of the resistance card passed");
@@ -307,7 +304,6 @@ async function safety(browser) {
   assert(await owner.isDisabled("#safetySave"));
   // Lowering works while the machine runs
   await owner.locator("#sheet").evaluate(el=>el.close());
-  // The last played pattern was Torque, which has its own speed limit
   await owner.selectOption("#pattern",{label:"Simple Stroke"});
   await owner.locator("#toggle").tap();
   await owner.waitForSelector("#state:text('Moving')");

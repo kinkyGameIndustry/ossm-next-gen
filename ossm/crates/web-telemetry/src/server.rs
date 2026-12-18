@@ -885,7 +885,7 @@ async fn handle_message(
             reply_surely(replies, r#"{"type":"preset","ok":false,"reason":"invalid"}"#).await;
         }
         Command::SavePreset { slot, pattern } => {
-            let snapshot = crate::presets::Snapshot::new(pattern as u8, &remote.status().pattern, ossm::tracking::settings());
+            let snapshot = crate::presets::Snapshot::new(pattern as u8, &remote.status().pattern, ossm::tracking::enabled(), ossm::tracking::settings());
             crate::presets::set(slot, Some(snapshot));
             info!("Client {} saved preset {}", session.id, slot + 1);
             preset_reply(replies, crate::persist::preset(slot, crate::persist::still(motion, remote))).await;
@@ -917,6 +917,13 @@ async fn handle_message(
                 reply_surely(replies, &text).await;
             }
         },
+        // A running pattern starts over with it (see the pattern runner)
+        Command::Torque(on) => {
+            if ossm::tracking::set_enabled(on) {
+                info!("Torque {}", if on { "on" } else { "off" });
+            }
+            reply_surely(replies, r#"{"type":"torque","ok":true}"#).await;
+        }
         // Applies live: the motion controller reads the settings every update
         Command::Tracking(update) => {
             let response = if ossm::tracking::configure(update.apply(ossm::tracking::settings())) {
@@ -1032,7 +1039,7 @@ async fn write_loop(
     let resend_every = STATE_RESEND_INTERVAL_MS / STATE_CHECK_INTERVAL_MS;
     let mut ticks_since_state = u64::MAX;
     let mut ticks_since_status = u64::MAX;
-    let mut last_state: Option<(EnginePhase, PatternState, ossm::tracking::Settings, ossm::tracking::Status)> = None;
+    let mut last_state: Option<(EnginePhase, PatternState, bool, ossm::tracking::Settings, ossm::tracking::Status)> = None;
     let mut last_status: Option<json::StatusKey> = None;
     let mut last_limits: Option<ossm::safety::SafetyLimits> = None;
     let mut last_presets: Option<u32> = None;
@@ -1063,7 +1070,7 @@ async fn write_loop(
             Either4::Second(()) => {
                 let status = remote.status();
                 // A new Torque phase or setting is sent right away too
-                let current = (status.engine, status.pattern, ossm::tracking::settings(), ossm::tracking::status());
+                let current = (status.engine, status.pattern, ossm::tracking::enabled(), ossm::tracking::settings(), ossm::tracking::status());
                 ticks_since_state = ticks_since_state.saturating_add(1);
                 if last_state != Some(current) || ticks_since_state >= resend_every {
                     json::state(current.0, &current.1, &mut message);

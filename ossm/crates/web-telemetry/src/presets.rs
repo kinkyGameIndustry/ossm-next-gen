@@ -4,8 +4,9 @@
 //! always starts from speed 0).
 //!
 //! A preset is saved from what the machine runs now: the pattern state
-//! (depth, stroke, speed, sensation) and the Torque settings. Loading one is
-//! up to the client, with the usual `set`, `tracking` and `play` messages.
+//! (depth, stroke, speed, sensation), Torque on or off and its settings.
+//! Loading one is up to the client, with the usual `set`, `torque`,
+//! `tracking` and `play` messages.
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -33,15 +34,22 @@ pub struct Snapshot {
     pub speed: f32,
     /// -1..1
     pub sensation: f32,
+    /// Torque on
+    pub torque: bool,
     pub tracking: Settings,
 }
 
-const VERSION: u8 = 1;
+/// 2: Torque became a switch for every pattern (byte 31), instead of a pattern
+const VERSION: u8 = 2;
+/// Version 1 had Torque and None as patterns 14 and 15
+const V1_TORQUE: u8 = 14;
+const V1_NONE: u8 = 15;
 
 impl Snapshot {
-    pub fn new(pattern: u8, state: &PatternState, tracking: Settings) -> Self {
+    pub fn new(pattern: u8, state: &PatternState, torque: bool, tracking: Settings) -> Self {
         Self {
             pattern,
+            torque,
             depth: state.depth as f32,
             stroke: state.stroke as f32,
             speed: state.speed as f32,
@@ -85,14 +93,22 @@ impl Snapshot {
         };
         out[27..29].copy_from_slice(&t.creep_mm.to_le_bytes());
         out[29..31].copy_from_slice(&t.detect_ms.to_le_bytes());
+        out[31] = u8::from(self.torque);
         out
     }
 
-    /// `None` for another version or values out of range.
+    /// `None` for an unknown version or values out of range. A version 1
+    /// record with the Torque pattern becomes Simple Stroke with Torque on.
     pub fn from_bytes(bytes: &[u8; RECORD_BYTES]) -> Option<Self> {
-        if bytes[0] != VERSION {
-            return None;
-        }
+        let (pattern, torque) = match bytes[0] {
+            VERSION if bytes[31] <= 1 => (bytes[1], bytes[31] == 1),
+            1 => match bytes[1] {
+                V1_TORQUE => (0, true),
+                V1_NONE => (V1_TORQUE, false),
+                other => (other, false),
+            },
+            _ => return None,
+        };
         let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
         let fraction = |i: usize| {
             let raw = u16_at(i);
@@ -116,11 +132,12 @@ impl Snapshot {
             creep_mm: u16_at(27),
             detect_ms: u16_at(29),
         };
-        if !tracking.valid() || usize::from(bytes[1]) >= pattern_engine::pattern_list().len() {
+        if !tracking.valid() || usize::from(pattern) >= pattern_engine::pattern_list().len() {
             return None;
         }
         Some(Self {
-            pattern: bytes[1],
+            pattern,
+            torque,
             depth: fraction(2)?,
             stroke: fraction(4)?,
             speed: fraction(6)?,
@@ -180,26 +197,43 @@ mod tests {
             detect_ms: 1000,
         };
         let state = PatternState { depth: 0.8125, stroke: 0.25, speed: 1.0, sensation: -0.5 };
-        let snapshot = Snapshot::new(3, &state, tracking);
+        let snapshot = Snapshot::new(3, &state, true, tracking);
         assert_eq!(Snapshot::from_bytes(&snapshot.to_bytes()), Some(snapshot));
-        let default = Snapshot::new(0, &PatternState::DEFAULT, Settings::DEFAULT);
+        let default = Snapshot::new(0, &PatternState::DEFAULT, false, Settings::DEFAULT);
         assert_eq!(Snapshot::from_bytes(&default.to_bytes()), Some(default));
         // Not exact in 1/10000: rounded, never out of range
-        let odd = Snapshot::new(1, &PatternState { depth: 0.33333, stroke: 1.0, speed: 0.0, sensation: -1.0 }, tracking);
+        let odd = Snapshot::new(1, &PatternState { depth: 0.33333, stroke: 1.0, speed: 0.0, sensation: -1.0 }, false, tracking);
         let back = Snapshot::from_bytes(&odd.to_bytes()).unwrap();
         assert!((back.depth - 0.3333).abs() < 1e-6 && back.sensation == -1.0 && back.stroke == 1.0);
     }
 
     #[test]
     fn rejects_records_that_are_not_presets() {
-        let good = Snapshot::new(2, &PatternState::DEFAULT, Settings::DEFAULT).to_bytes();
+        let good = Snapshot::new(2, &PatternState::DEFAULT, false, Settings::DEFAULT).to_bytes();
         // Erased flash
         assert_eq!(Snapshot::from_bytes(&[0xFF; RECORD_BYTES]), None);
         assert_eq!(Snapshot::from_bytes(&[0; RECORD_BYTES]), None);
-        for (index, value) in [(0, 2), (1, 200), (3, 0xFF), (9, 0x7F), (10, 0), (20, 0), (25, 3), (26, 9)] {
+        for (index, value) in [(0, 3), (1, 200), (3, 0xFF), (9, 0x7F), (10, 0), (20, 0), (25, 3), (26, 9), (31, 2)] {
             let mut bad = good;
             bad[index] = value;
             assert_eq!(Snapshot::from_bytes(&bad), None, "byte {index} = {value}");
         }
+    }
+
+    #[test]
+    fn version_1_records_get_torque_as_a_switch() {
+        let v1 = |pattern: u8| {
+            let mut bytes = Snapshot::new(pattern, &PatternState::DEFAULT, false, Settings::DEFAULT).to_bytes();
+            bytes[0] = 1;
+            bytes[1] = pattern;
+            bytes[31] = 0;
+            Snapshot::from_bytes(&bytes).map(|s| (s.pattern, s.torque))
+        };
+        // The Torque pattern: Simple Stroke with Torque on
+        assert_eq!(v1(14), Some((0, true)));
+        // None moved down one
+        assert_eq!(v1(15), Some((14, false)));
+        assert_eq!(pattern_engine::pattern_list()[14].name, "None");
+        assert_eq!(v1(2), Some((2, false)));
     }
 }

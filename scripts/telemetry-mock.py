@@ -50,8 +50,9 @@ TRACKING_BOUNDS = {"output": (5, 100), "accel": (50, 300), "error": (2, 10), "gi
 TRACKING_CHOICES = {"rforce": ("softer", "same", "build"), "after": ("shorter", "reverse", "pause")}
 # Names older clients use
 TRACKING_ALIASES = {"speed": "rspeed", "stall": "detect"}
-# When Torque started playing, for the simulated resistance (see `resistance`)
-TORQUE = {"since": None}
+# Torque on or off for every pattern (ossm::tracking::enabled), and when a
+# pattern started playing with it, for the simulated resistance (see `resistance`)
+TORQUE = {"on": False, "since": None}
 # Safety limits (ossm::safety), fractions of the machine's maxima
 LIMITS = {"speed": 1.0, "depth": 1.0, "stroke": 1.0, "acceleration": 1.0}
 LIMITS_MIN = {"speed": 0.05, "depth": 0.1, "stroke": 0.05, "acceleration": 0.05}
@@ -159,7 +160,7 @@ def handle_message(text: str, session: dict) -> list:
             if not 0 <= m["pattern"] < len(patterns()):
                 return [{"type": "preset", "ok": False, "reason": "invalid"}]
             PRESETS[slot] = {"pattern": m["pattern"], **{k: STATE[k] for k in ("depth", "stroke", "speed", "sensation")},
-                             "tracking": dict(TRACKING)}
+                             "torque": TORQUE["on"], "tracking": dict(TRACKING)}
         else:
             return [{"type": "error", "message": "unknown message"}]
         PRESETS_VERSION[0] += 1
@@ -177,6 +178,12 @@ def handle_message(text: str, session: dict) -> list:
         for key in ("speed", "depth", "stroke"):
             STATE[key] = min(STATE[key], LIMITS[key])
         return [{"type": "limits", "ok": True}]
+    if kind == "torque":
+        if not isinstance(m.get("on"), bool):
+            return []
+        if TORQUE["on"] != m["on"]:
+            TORQUE["on"], TORQUE["since"] = m["on"], None
+        return [{"type": "torque", "ok": True}]
     if kind == "tracking":
         update = tracking_update(m)
         if update:
@@ -234,12 +241,11 @@ def tracking_update(m: dict):
 
 
 def torque_playing() -> bool:
-    names = [p["name"] for p in patterns()]
-    return STATE["engine"] == "playing" and names[STATE["pattern"]] == "Torque"
+    return STATE["engine"] == "playing" and TORQUE["on"]
 
 
 def resistance() -> dict:
-    """A scripted resistance event while Torque plays: push, then give way, hold and retry
+    """A scripted resistance event while a pattern plays with Torque on: push, then give way, hold and retry
     for each attempt, then what `after` says. Only the reported phase is simulated."""
     if not torque_playing():
         TORQUE["since"] = None
@@ -395,7 +401,7 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 if active:
                     LAST_PATTERN[0] = STATE["pattern"]
                 state = {**STATE, "pattern": STATE["pattern"] if active else None, "last": LAST_PATTERN[0]}
-                tracking = {**TRACKING, "speed": TRACKING["rspeed"], "stall": TRACKING["detect"], **resistance()}
+                tracking = {"on": TORQUE["on"], **TRACKING, "speed": TRACKING["rspeed"], "stall": TRACKING["detect"], **resistance()}
                 send({"type": "state", "tracking": tracking, **state})
             if STATE["engine"] == "playing":
                 PHASE += 2 * math.pi * (0.2 + 1.2 * STATE["speed"]) / RATE_HZ / max(1, CLIENTS)

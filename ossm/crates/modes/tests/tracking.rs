@@ -23,6 +23,10 @@ struct Drive {
     obstruction: Cell<Option<f64>>,
     torque: Cell<f64>,
     recovery: Cell<Option<(f64, f64)>>,
+    /// Updates the reported position trails the drive, like a real drive
+    /// over RS485.
+    lag: Cell<usize>,
+    reported: core::cell::RefCell<std::collections::VecDeque<f64>>,
 }
 
 impl Board for &Drive {
@@ -49,6 +53,11 @@ impl Board for &Drive {
             self.actual
                 .set(mm.min(self.obstruction.get().unwrap_or(f64::INFINITY)));
         }
+        let mut reported = self.reported.borrow_mut();
+        reported.push_back(self.actual.get());
+        while reported.len() > self.lag.get() + 1 {
+            reported.pop_front();
+        }
         Ok(())
     }
     async fn set_torque(&mut self, value: f64) -> Result<(), ()> {
@@ -63,7 +72,11 @@ impl Board for &Drive {
         if current {
             self.current_reads.set(self.current_reads.get() + 1);
         }
-        Ok(Some((self.actual.get(), current.then_some(0.3))))
+        let actual = match self.lag.get() {
+            0 => self.actual.get(),
+            _ => self.reported.borrow().front().copied().unwrap_or(self.actual.get()),
+        };
+        Ok(Some((actual, current.then_some(0.3))))
     }
     async fn recovery_limits(&mut self, limits: Option<(f64, f64)>) -> Result<(), ()> {
         self.recovery.set(limits);
@@ -96,8 +109,10 @@ fn torque_yields_reverses_and_respects_stop() {
         // Exercise the real pattern registry. Even with a lowered Torque ceiling,
         // other patterns and drag control must never poll the encoder or inherit it.
         let index = |name| pattern_list().iter().position(|p| p.name == name).unwrap();
-        let torque = index("Torque");
-        let simple = index("Simple Stroke");
+        // Torque is a switch now: Simple Stroke with Torque on is the old
+        // Torque pattern, and Force is the Torque output
+        let torque = index("Simple Stroke");
+        let force = |pct: u16| assert!(tracking::configure(tracking::Settings { output_pct: pct, ..tracking::settings() }));
         let sender = &patterns;
         let wait_for = |phase| async move {
             for _ in 0..200 {
@@ -109,9 +124,6 @@ fn torque_yields_reverses_and_respects_stop() {
             panic!("expected {phase:?}, saw {:?}", sender.phase());
         };
         for (i, pattern) in pattern_list().iter().enumerate() {
-            if i == torque {
-                continue;
-            }
             patterns.update(PatternUpdate::Speed(0.8)).unwrap();
             patterns.send(PatternEvent::Play(i));
             wait_for(EnginePhase::Playing(i)).await;
@@ -126,6 +138,7 @@ fn torque_yields_reverses_and_respects_stop() {
             wait_for(EnginePhase::Idle).await;
         }
         for manual in [false, true] {
+            tracking::set_enabled(true);
             patterns.update(PatternUpdate::Speed(0.2)).unwrap();
             patterns.send(PatternEvent::Play(torque));
             wait_for(EnginePhase::Playing(torque)).await;
@@ -139,8 +152,15 @@ fn torque_yields_reverses_and_respects_stop() {
                 patterns.move_to(0.3);
                 wait_for(EnginePhase::Manual).await;
             } else {
-                patterns.send(PatternEvent::Play(simple));
-                wait_for(EnginePhase::Playing(simple)).await;
+                // Switched off: starts over without Torque
+                tracking::set_enabled(false);
+                for _ in 0..300 {
+                    if drive.torque.get() == 1.0 {
+                        break;
+                    }
+                    Timer::after_millis(10).await;
+                }
+                assert_eq!(patterns.phase(), EnginePhase::Playing(torque));
             }
             let reads = drive.reads.get();
             Timer::after_millis(500).await;
@@ -151,7 +171,8 @@ fn torque_yields_reverses_and_respects_stop() {
             wait_for(EnginePhase::Idle).await;
         }
         // Ask for full speed independently of the web slider. The 40% drive
-        // ceiling wins over 50% Sensation output, even across reversals.
+        // ceiling holds, even across reversals.
+        tracking::set_enabled(true);
         patterns.update(PatternUpdate::Speed(1.0)).unwrap();
         patterns.send(PatternEvent::Play(torque));
         wait_for(EnginePhase::Playing(torque)).await;
@@ -165,13 +186,13 @@ fn torque_yields_reverses_and_respects_stop() {
             if sample.phase == MotionPhase::Moving && sample.feedback.is_some() {
                 moving += 1;
                 peak = peak.max(sample.velocity_mm_s.abs());
-                assert!(sample.acceleration_mm_s2.abs() <= 1200.01);
+                assert!(sample.acceleration_mm_s2.abs() <= 4800.01);
                 assert!(!sample.feedback.unwrap().recovering);
                 assert_eq!(sample.feedback.unwrap().current_a, None);
             }
         }
         assert!(moving > 170);
-        assert!((185.0..=186.01).contains(&peak), "{peak}");
+        assert!((377.0..=378.01).contains(&peak), "{peak}");
         assert_eq!(drive.current_reads.get(), initial_reads);
 
         patterns.send(PatternEvent::Pause);
@@ -196,61 +217,63 @@ fn torque_yields_reverses_and_respects_stop() {
         let mut previous = loop {
             Timer::after_millis(10).await;
             let sample = samples.try_next_message_pure().unwrap();
-            if sample.velocity_mm_s.abs() > 185.0 {
+            if sample.velocity_mm_s.abs() > 370.0 {
                 break sample.velocity_mm_s;
             }
         };
-        patterns.update(PatternUpdate::Sensation(-0.5)).unwrap();
+        force(25);
         let mut reduced_peak = 0.0_f64;
         for tick in 0..180 {
             Timer::after_millis(10).await;
             let sample = samples.try_next_message_pure().unwrap();
-            assert!((sample.velocity_mm_s - previous).abs() <= 12.01, "{tick}: {sample:?}");
+            assert!((sample.velocity_mm_s - previous).abs() <= 48.01, "{tick}: {sample:?}");
             previous = sample.velocity_mm_s;
             if tick > 30 {
                 assert_eq!(drive.torque.get(), 0.25);
-                assert!(sample.acceleration_mm_s2.abs() <= 750.01, "{tick}: {sample:?}");
+                assert!(sample.acceleration_mm_s2.abs() <= 3000.01, "{tick}: {sample:?}");
                 reduced_peak = reduced_peak.max(previous.abs());
             }
         }
-        assert!((149.0..=150.01).contains(&reduced_peak), "{reduced_peak}");
+        assert!((299.0..=300.01).contains(&reduced_peak), "{reduced_peak}");
         // Also cut output sharply during acceleration, before reaching
         // the lower speed. The old ramp must brake without leaving the stroke.
         loop {
             Timer::after_millis(10).await;
             let sample = samples.try_next_message_pure().unwrap();
-            if sample.acceleration_mm_s2 > 500.0 && sample.velocity_mm_s > 0.0 {
+            if sample.acceleration_mm_s2 > 2000.0 && sample.velocity_mm_s > 0.0 {
                 break;
             }
         }
-        patterns.update(PatternUpdate::Sensation(-0.9)).unwrap();
+        force(5);
         for tick in 0..250 {
             Timer::after_millis(10).await;
             let sample = samples.try_next_message_pure().unwrap();
             assert!((0.0..=110.501).contains(&sample.position_mm), "{tick}: {sample:?}");
             if tick > 40 {
-                assert!(sample.velocity_mm_s.abs() <= 66.01, "{tick}: {sample:?}");
-                assert!(sample.acceleration_mm_s2.abs() <= 150.01, "{tick}: {sample:?}");
+                assert!(sample.velocity_mm_s.abs() <= 132.01, "{tick}: {sample:?}");
+                assert!(sample.acceleration_mm_s2.abs() <= 600.01, "{tick}: {sample:?}");
             }
         }
         assert_eq!(patterns.phase(), EnginePhase::Playing(torque));
-        patterns.update(PatternUpdate::Sensation(0.0)).unwrap();
+        force(40);
         Timer::after_millis(200).await;
         drop(samples);
         patterns.send(PatternEvent::Stop);
         wait_for(EnginePhase::Idle).await;
 
-        // With the default output ceiling, exercise each quarter of the
-        // Sensation range and a user speed lower than the dynamic limit.
+        // Each quarter of the Force range, and a user speed lower than the
+        // dynamic limit. The drive reports 30 ms late: 18 mm behind at full
+        // speed, which is no resistance.
         assert!(tracking::configure(tracking::Settings::DEFAULT));
-        for (sensation, requested, max_speed, max_accel) in [
-            (-0.5, 1.0, 150.0, 750.0),
-            (0.0, 1.0, 210.0, 1500.0),
-            (0.5, 1.0, 258.0, 2250.0),
-            (1.0, 1.0, 300.0, 3000.0),
-            (1.0, 0.1, 60.0, 3000.0),
+        drive.lag.set(3);
+        for (output, requested, max_speed, max_accel) in [
+            (25, 1.0, 300.0, 3000.0),
+            (50, 1.0, 420.0, 6000.0),
+            (75, 1.0, 516.0, 9000.0),
+            (100, 1.0, 600.0, 12000.0),
+            (100, 0.1, 60.0, 12000.0),
         ] {
-            patterns.update(PatternUpdate::Sensation(sensation)).unwrap();
+            force(output);
             patterns.update(PatternUpdate::Speed(requested)).unwrap();
             patterns.send(PatternEvent::Play(torque));
             wait_for(EnginePhase::Playing(torque)).await;
@@ -269,6 +292,8 @@ fn torque_yields_reverses_and_respects_stop() {
             patterns.send(PatternEvent::Stop);
             wait_for(EnginePhase::Idle).await;
         }
+        drive.lag.set(0);
+        drive.reported.borrow_mut().clear();
         // A single immediate retry, then reverse: the plain reversal of
         // earlier versions (resistance.rs covers the other settings).
         assert!(tracking::configure(tracking::Settings {
@@ -279,10 +304,9 @@ fn torque_yields_reverses_and_respects_stop() {
             after: tracking::After::Reverse,
             ..tracking::Settings::DEFAULT
         }));
-        patterns.update(PatternUpdate::Sensation(0.0)).unwrap();
 
-        // The real Torque pattern must keep cycling when only one direction
-        // is obstructed. The output follows a lower Sensation even mid-recovery.
+        // A Torque pattern must keep cycling when only one direction is
+        // obstructed. The output follows a lower Force even mid-recovery.
         patterns.update(PatternUpdate::Speed(0.2)).unwrap();
         drive.obstruction.set(Some(60.0));
         patterns.send(PatternEvent::Play(torque));
@@ -293,7 +317,7 @@ fn torque_yields_reverses_and_respects_stop() {
             }
             assert_eq!(drive.actual.get(), 60.0);
             if cycle == 0 {
-                patterns.update(PatternUpdate::Sensation(-0.5)).unwrap();
+                force(25);
             }
             Timer::after_millis(150).await;
             assert_eq!(drive.torque.get(), 0.25);
@@ -305,6 +329,8 @@ fn torque_yields_reverses_and_respects_stop() {
                 Timer::after_millis(10).await;
             }
         }
+        // Force back to the 40% ceiling (the old Sensation left it alone)
+        force(40);
         // A completely stuck motor gets a single limited return attempt.
         drive.obstruction.set(None);
         while drive.actual.get() < 45.0 {

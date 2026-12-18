@@ -113,6 +113,8 @@ pub enum Command<'a> {
     Move(f64),
     /// Change the control code (6 digits)
     SetCode(&'a str),
+    /// Torque on or off, for every pattern
+    Torque(bool),
     /// Torque settings, any of them (see [`tracking_update`])
     Tracking(ossm::tracking::Update),
     /// Announce a firmware image (see [`crate::update`]): its size in bytes
@@ -159,6 +161,7 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
             }
         }
         "tracking" => tracking_update(text).map(Command::Tracking),
+        "torque" => bool_field(text, "on").map(Command::Torque),
         "update" => {
             let size = number_field(text, "size")?;
             let sha256 = crate::update::parse_hex::<32>(string_field(text, "sha256")?)?;
@@ -269,6 +272,17 @@ pub(crate) fn string_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     Some(&value[..value.find('"')?])
 }
 
+fn bool_field(text: &str, key: &str) -> Option<bool> {
+    let value = raw_field(text, key)?;
+    if value.starts_with("true") {
+        Some(true)
+    } else if value.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn number_field(text: &str, key: &str) -> Option<f64> {
     let value = raw_field(text, key)?;
     let end = value
@@ -357,6 +371,10 @@ mod tests {
         assert_eq!(parse(r#"{ "type" : "play" , "pattern" : 7 }"#), Some(Command::Play(7)));
         assert_eq!(parse(r#"{"type":"stop"}"#), Some(Command::Stop));
         assert_eq!(parse(r#"{"type":"release"}"#), Some(Command::Release));
+        assert_eq!(parse(r#"{"type":"torque","on":true}"#), Some(Command::Torque(true)));
+        assert_eq!(parse(r#"{"type":"torque", "on" : false}"#), Some(Command::Torque(false)));
+        assert_eq!(parse(r#"{"type":"torque","on":1}"#), None);
+        assert_eq!(parse(r#"{"type":"torque"}"#), None);
         assert_eq!(parse(r#"{"type":"move","position":0.25}"#), Some(Command::Move(0.25)));
         assert_eq!(parse(r#"{"type":"move","position":1}"#), Some(Command::Move(1.0)));
         assert_eq!(parse(r#"{"type":"code","code":"271828"}"#), Some(Command::SetCode("271828")));

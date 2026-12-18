@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use embassy_futures::select::{self, Either, Either3};
+use embassy_futures::select::{self, Either, Either3, Either4};
 use embassy_time::{Duration, Ticker};
 use embedded_hal_async::delay::DelayNs;
 use log::info;
@@ -206,33 +206,49 @@ impl PatternRunner {
                     state = follow_manual_target::<N>(engine, motion).await;
                 }
                 RunnerState::Playing(idx) => {
-                    let torque = matches!(patterns[idx], AnyPattern::Torque(_));
+                    // Torque as it is now: switching it starts the pattern over
+                    let torque = ossm::tracking::enabled();
+                    ossm::tracking::clear_toggled();
+                    // Switched while paused: start over on Resume
+                    let mut switched = false;
                     let mut ctx = PatternCtx::new(motion, pattern_state, delay.clone());
                     let pattern_fut = core::pin::pin!(patterns[idx].run(&mut ctx));
                     let mut pattern_fut = pattern_fut;
                     // While paused the pattern is not polled, so it issues no
                     // moves, whether or not the motor was mid-move.
                     let mut paused = false;
-                    if torque {
-                        ossm::tracking::clear_pause_request();
-                    }
+                    ossm::tracking::clear_pause_request();
 
                     loop {
                         let result = if paused {
-                            Either3::Second(next_event(engine).await)
-                        } else if torque {
+                            match select::select(next_event(engine), ossm::tracking::toggled()).await {
+                                Either::First(event) => Either4::Second(event),
+                                Either::Second(()) => Either4::Fourth(()),
+                            }
+                        } else {
                             // Torque can pause itself after its last attempt
                             // against resistance (the motor is paused already)
-                            select::select3(
+                            select::select4(
                                 pattern_fut.as_mut(),
                                 next_event(engine),
                                 ossm::tracking::pause_requested(),
+                                ossm::tracking::toggled(),
                             )
                             .await
-                        } else {
-                            match select::select(pattern_fut.as_mut(), next_event(engine)).await {
-                                Either::First(result) => Either3::First(result),
-                                Either::Second(event) => Either3::Second(event),
+                        };
+                        let result = match result {
+                            Either4::First(result) => Either3::First(result),
+                            Either4::Second(event) => Either3::Second(event),
+                            Either4::Third(()) => Either3::Third(()),
+                            Either4::Fourth(()) if paused => {
+                                switched = true;
+                                continue;
+                            }
+                            Either4::Fourth(()) => {
+                                if restart_with_torque(engine, motion, torque, idx, &mut state).await {
+                                    break;
+                                }
+                                continue;
                             }
                         };
 
@@ -276,6 +292,21 @@ impl PatternRunner {
                                     }
                                     paused = true;
                                     store_and_publish(engine, EnginePhase::Paused(idx));
+                                }
+                                PatternEvent::Resume if paused && switched => {
+                                    if !restart_with_torque(engine, motion, torque, idx, &mut state).await {
+                                        // Unchanged after all (switched back): just resume
+                                        if !resume_when_paused(motion).await {
+                                            stop_motor(motion).await;
+                                            set_state(engine, &mut state, RunnerState::Idle);
+                                            break;
+                                        }
+                                        paused = false;
+                                        switched = false;
+                                        store_and_publish(engine, EnginePhase::Playing(idx));
+                                        continue;
+                                    }
+                                    break;
                                 }
                                 PatternEvent::Resume if paused => {
                                     if !resume_when_paused(motion).await {
@@ -332,6 +363,29 @@ impl PatternRunner {
             }
         }
     }
+}
+
+/// Torque was switched while pattern `idx` plays: starts it over, so every
+/// move follows the new setting. Torque moves end first (a resistance
+/// handled with Torque never carries over). False when Torque is as the
+/// pattern started (switched back and forth): nothing to do.
+async fn restart_with_torque(
+    engine: &PatternEngine,
+    motion: &MotionSender,
+    torque: bool,
+    idx: usize,
+    state: &mut RunnerState,
+) -> bool {
+    if ossm::tracking::enabled() == torque {
+        return false;
+    }
+    if torque && motion.end_torque().await != StateResponse::Completed {
+        stop_motor(motion).await;
+        set_state(engine, state, RunnerState::Idle);
+        return true;
+    }
+    set_state(engine, state, RunnerState::Playing(idx));
+    true
 }
 
 /// Decelerate the motor if it is mid-move. Between moves there is nothing
