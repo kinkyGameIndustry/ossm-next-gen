@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering}
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Ticker};
+use embassy_time::{Duration, Instant, Ticker};
 use esp_hal::{
     interrupt::{Priority, software::SoftwareInterruptControl},
     peripherals::{BT, CPU_CTRL, LPWR, SW_INTERRUPT, TIMG0, WIFI},
@@ -218,8 +218,10 @@ pub struct Config {
 
 #[embassy_executor::task]
 async fn motion_task(controller: &'static mut MotionController<'static, board::Board>) {
-    let interval_us = (UPDATE_INTERVAL_SECS * 1_000_000.0) as u64;
+    controller.allow_rate_changes();
+    let mut interval_us = controller.update_interval_us();
     let mut ticker = Ticker::every(Duration::from_micros(interval_us));
+    let mut due = Instant::now() + Duration::from_micros(interval_us);
 
     let mut first = true;
     loop {
@@ -237,7 +239,23 @@ async fn motion_task(controller: &'static mut MotionController<'static, board::B
             first = false;
         }
         MOTION_STAGE.store(MotionStage::Waiting as u8, Ordering::Relaxed);
+        if controller.update_interval_us() != interval_us {
+            interval_us = controller.update_interval_us();
+            ticker = Ticker::every(Duration::from_micros(interval_us));
+            due = Instant::now() + Duration::from_micros(interval_us);
+        } else if Instant::now() > due + Duration::from_micros(interval_us) {
+            // Homing took many seconds or planning a stroke several updates.
+            // Catching up would send a burst of positions, and after homing
+            // run updates back to back for minutes, which leaves the planner
+            // below this loop no time: a new speed never took effect. Go on
+            // from here instead. An update that is only a little late is made
+            // up for by the next ones: waiting a whole interval more would
+            // hold the rod back each time
+            ticker.reset();
+            due = Instant::now() + Duration::from_micros(interval_us);
+        }
         ticker.next().await;
+        due += Duration::from_micros(interval_us);
         MOTION_TICKS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -250,14 +268,13 @@ pub struct Esp32s3 {
     indicator: Option<indicator::Output>,
     core_1: Option<(SW_INTERRUPT<'static>, CPU_CTRL<'static>)>,
     radio: Option<(WIFI<'static>, BT<'static>)>,
-    /// Kept from `start_indicator` for the telemetry server, which starts
-    /// with the remotes.
-    #[cfg(feature = "websocket")]
+    /// Kept from `start_indicator` for the remotes, which report what the
+    /// machine does.
     motion: Option<MotionObserver>,
     /// WiFi settings loaded in `init`, before the motion core starts.
     #[cfg(feature = "websocket")]
     wifi: Option<(
-        ble_remote::provisioning::WifiMode,
+        ble_remote::wifi_plan::Plan,
         Option<wifi_store::WifiStore>,
         Option<web_telemetry::AccessKey>,
         Option<web_telemetry::ControlCode>,
@@ -272,7 +289,6 @@ impl Esp32s3 {
             indicator: None,
             core_1: None,
             radio: None,
-            #[cfg(feature = "websocket")]
             motion: None,
             #[cfg(feature = "websocket")]
             wifi: None,
@@ -376,7 +392,13 @@ impl Platform for Esp32s3 {
                 }),
             );
             let mut store = wifi_store::WifiStore::new();
-            let mode = network::initial_mode(store.as_mut());
+            if let Some(store) = store.as_mut() {
+                store.repair();
+            }
+            let plan = ble_remote::wifi_plan::Plan::new(
+                network::initial_choice(store.as_mut()),
+                diagnostics::take_setup(),
+            );
             let key = store.as_mut().and_then(|store| store.load_key());
             let code = store.as_mut().and_then(|store| store.load_code());
             // Presets and the last settings, for the telemetry server
@@ -384,6 +406,10 @@ impl Platform for Esp32s3 {
                 let presets = core::array::from_fn(|slot| store.load_snapshot(slot));
                 let last = store.load_snapshot(web_telemetry::presets::SLOTS);
                 network::set_stored(presets, last);
+                ossm::machine::shared().access.restore(&store.load_apps());
+                if let Some(name) = store.load_name() {
+                    ossm::machine::shared().restore_name(name);
+                }
             }
             // Before the first move: the owner's limits apply from the start
             if let Some(limits) = store.as_mut().and_then(|store| store.load_limits()) {
@@ -396,7 +422,11 @@ impl Platform for Esp32s3 {
                     limits.acceleration * 100.0
                 );
             }
-            self.wifi = Some((mode, store, key, code));
+            if let Some(tuning) = store.as_mut().and_then(|store| store.load_tuning()) {
+                ossm::tuning::restore(tuning);
+                info!("Motor tuning: {:?}", tuning.settings);
+            }
+            self.wifi = Some((plan, store, key, code));
         }
 
         let motor = motor::build(config.motor).await?;
@@ -520,11 +550,9 @@ impl Platform for Esp32s3 {
     }
 
     fn start_indicator(&mut self, motion: MotionObserver, patterns: PatternObserver) {
+        self.motion = Some(motion.clone());
         #[cfg(feature = "websocket")]
-        {
-            self.motion = Some(motion.clone());
-            self.spawner.must_spawn(ota::confirm_task(motion.clone()));
-        }
+        self.spawner.must_spawn(ota::confirm_task(motion.clone()));
         indicator::start(&self.spawner, self.indicator.take(), motion, patterns);
     }
 
@@ -543,12 +571,13 @@ impl Platform for Esp32s3 {
     fn start_remotes(&mut self, remotes: Remotes<OssmMode>, limits: &MotionLimits) {
         let scope = Scope::new().sends::<PatternInput>().switches_modes();
         let (wifi, bt) = self.radio.take().expect("start_remotes runs once");
+        let motion = self.motion.take().expect("start_indicator runs before the remotes");
         #[cfg(feature = "websocket")]
-        let telemetry = match (self.motion.take(), self.wifi.take()) {
-            (Some(motion), Some((mode, store, key, code))) => Some(radio::Telemetry {
+        let telemetry = match (motion.clone(), self.wifi.take()) {
+            (motion, Some((wifi, store, key, code))) => Some(radio::Telemetry {
                 remote: remotes.handle(RemoteId::Web, scope),
                 motion,
-                mode,
+                wifi,
                 store,
                 key,
                 code,
@@ -563,6 +592,7 @@ impl Platform for Esp32s3 {
             bt,
             remotes.handle(RemoteId::Radr, scope),
             remotes.handle(RemoteId::M5, scope),
+            motion,
             limits,
             #[cfg(feature = "websocket")]
             telemetry,

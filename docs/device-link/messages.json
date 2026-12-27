@@ -1,0 +1,1110 @@
+{
+ "about": "Device link WebSocket examples (docs/device-link.md). `messages` in order as the machine sends them to OSSM Streaming Tools; `expected` is what the client makes of them.",
+ "cases": [
+  {
+   "name": "ready",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "ready",
+     "moving": false,
+     "homed": false,
+     "fault": null,
+     "operator": "free",
+     "you": false,
+     "pattern": 0
+    }
+   ],
+   "expected": {
+    "state": "ready",
+    "operator": "free",
+    "you": false,
+    "fault": null,
+    "moving": false
+   }
+  },
+  {
+   "name": "homing",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "homing",
+     "moving": true,
+     "homed": false,
+     "fault": null,
+     "operator": "m5",
+     "you": false,
+     "pattern": 0
+    }
+   ],
+   "expected": {
+    "state": "homing",
+    "operator": "m5",
+    "you": false,
+    "fault": null,
+    "moving": true
+   }
+  },
+  {
+   "name": "active, ost, you",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 41,
+     "state": "active",
+     "moving": true,
+     "homed": true,
+     "fault": null,
+     "operator": "ost",
+     "you": true,
+     "pattern": 7
+    }
+   ],
+   "expected": {
+    "state": "active",
+    "operator": "ost",
+    "you": true,
+    "fault": null,
+    "moving": true
+   }
+  },
+  {
+   "name": "active, other viewer",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "active",
+     "moving": true,
+     "homed": true,
+     "fault": null,
+     "operator": "viewer",
+     "you": false,
+     "pattern": 7
+    }
+   ],
+   "expected": {
+    "state": "active",
+    "operator": "viewer",
+    "you": false,
+    "fault": null,
+    "moving": true
+   }
+  },
+  {
+   "name": "paused",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "paused",
+     "moving": false,
+     "homed": true,
+     "fault": null,
+     "operator": "ost",
+     "you": true,
+     "pattern": 7
+    }
+   ],
+   "expected": {
+    "state": "paused",
+    "operator": "ost",
+    "you": true,
+    "fault": null,
+    "moving": false
+   }
+  },
+  {
+   "name": "fault",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "fault",
+     "moving": false,
+     "homed": false,
+     "fault": "tracking",
+     "operator": "free",
+     "you": false,
+     "pattern": 0
+    }
+   ],
+   "expected": {
+    "state": "fault",
+    "operator": "free",
+    "you": false,
+    "fault": "tracking",
+    "moving": false
+   }
+  },
+  {
+   "name": "homing failed",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "fault",
+     "moving": false,
+     "homed": false,
+     "fault": "homing_failed",
+     "operator": "free",
+     "you": false,
+     "pattern": 0
+    }
+   ],
+   "expected": {
+    "state": "fault",
+    "operator": "free",
+    "you": false,
+    "fault": "homing_failed",
+    "moving": false
+   }
+  },
+  {
+   "name": "operator of a later version",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "active",
+     "moving": false,
+     "homed": true,
+     "fault": null,
+     "operator": "watch",
+     "you": false,
+     "pattern": 0
+    }
+   ],
+   "expected": {
+    "state": "active",
+    "operator": "app",
+    "you": false,
+    "fault": null,
+    "moving": false
+   }
+  },
+  {
+   "name": "nothing received yet",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    }
+   ],
+   "expected": {
+    "state": "unknown",
+    "operator": "free",
+    "you": false,
+    "fault": null,
+    "moving": false
+   }
+  },
+  {
+   "name": "machine wins over status",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ],
+     "device": {
+      "id": "24587c7c42ab",
+      "name": "OSSM 42AB"
+     },
+     "session": "9f3c21a7",
+     "features": [
+      "machine",
+      "operator",
+      "manual",
+      "torque",
+      "pairing",
+      "take_over"
+     ]
+    },
+    {
+     "type": "machine",
+     "session": "9f3c21a7",
+     "seq": 1,
+     "state": "active",
+     "moving": true,
+     "homed": false,
+     "fault": null,
+     "operator": "m5",
+     "you": false,
+     "pattern": 0
+    },
+    {
+     "type": "status",
+     "motor": "disabled",
+     "homing": "not_homed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "free"
+    },
+    {
+     "type": "state",
+     "engine": "idle",
+     "pattern": null,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "active",
+    "operator": "m5",
+    "you": false,
+    "fault": null,
+    "moving": true
+   }
+  },
+  {
+   "name": "older firmware: ready",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "disabled",
+     "homing": "not_homed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "free"
+    },
+    {
+     "type": "state",
+     "engine": "idle",
+     "pattern": null,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "ready",
+    "operator": "free",
+    "you": false,
+    "fault": null,
+    "moving": false
+   }
+  },
+  {
+   "name": "older firmware: homing",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "moving",
+     "homing": "homing",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "you"
+    },
+    {
+     "type": "state",
+     "engine": "homing",
+     "pattern": null,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "homing",
+    "operator": "ost",
+    "you": true,
+    "fault": null,
+    "moving": true
+   }
+  },
+  {
+   "name": "older firmware: playing",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "moving",
+     "homing": "homed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "you"
+    },
+    {
+     "type": "state",
+     "engine": "playing",
+     "pattern": 7,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "active",
+    "operator": "ost",
+    "you": true,
+    "fault": null,
+    "moving": true
+   }
+  },
+  {
+   "name": "older firmware: paused but braking",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "stopping",
+     "homing": "homed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "other"
+    },
+    {
+     "type": "state",
+     "engine": "paused",
+     "pattern": 7,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "active",
+    "operator": "app",
+    "you": false,
+    "fault": null,
+    "moving": true
+   }
+  },
+  {
+   "name": "older firmware: paused",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "paused",
+     "homing": "homed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "other"
+    },
+    {
+     "type": "state",
+     "engine": "paused",
+     "pattern": 7,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "paused",
+    "operator": "app",
+    "you": false,
+    "fault": null,
+    "moving": false
+   }
+  },
+  {
+   "name": "older firmware: fault",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "disabled",
+     "homing": "not_homed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": "motor_unresponsive",
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "free"
+    },
+    {
+     "type": "state",
+     "engine": "idle",
+     "pattern": null,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "fault",
+    "operator": "free",
+    "you": false,
+    "fault": "motor_unresponsive",
+    "moving": false
+   }
+  },
+  {
+   "name": "older firmware: homing failed",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "disabled",
+     "homing": "failed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "free"
+    },
+    {
+     "type": "state",
+     "engine": "idle",
+     "pattern": null,
+     "last": 7,
+     "depth": 0.75,
+     "stroke": 0.5,
+     "speed": 0.25,
+     "sensation": -0.4
+    }
+   ],
+   "expected": {
+    "state": "fault",
+    "operator": "free",
+    "you": false,
+    "fault": "homing_failed",
+    "moving": false
+   }
+  },
+  {
+   "name": "older firmware: only status so far",
+   "messages": [
+    {
+     "type": "hello",
+     "protocol": 2,
+     "rateHz": 100,
+     "minPosition": 10.0,
+     "maxPosition": 190.0,
+     "maxVelocity": 600.0,
+     "maxAcceleration": 20000.0,
+     "control": true,
+     "manual": true,
+     "acceleration": true,
+     "patterns": [
+      {
+       "idx": 0,
+       "name": "Simple Stroke",
+       "description": ""
+      },
+      {
+       "idx": 7,
+       "name": "Knot",
+       "description": ""
+      }
+     ]
+    },
+    {
+     "type": "status",
+     "motor": "disabled",
+     "homing": "not_homed",
+     "homingCount": 0,
+     "homingMs": 0,
+     "homingKept": 0,
+     "fault": null,
+     "torque": 1.0,
+     "uptime": 5,
+     "clients": 1,
+     "control": "free"
+    }
+   ],
+   "expected": {
+    "state": "unknown",
+    "operator": "free",
+    "you": false,
+    "fault": null,
+    "moving": false
+   }
+  }
+ ],
+ "errors": [
+  {
+   "type": "error",
+   "message": "not in control",
+   "code": "not_in_control"
+  },
+  {
+   "type": "error",
+   "message": "unknown message",
+   "code": "unsupported"
+  },
+  {
+   "type": "error",
+   "message": "unknown pattern",
+   "code": "invalid"
+  },
+  {
+   "type": "error",
+   "message": "command rejected",
+   "code": "rejected"
+  }
+ ]
+}

@@ -74,11 +74,11 @@ Motors: 57AIM series (RS485/Modbus or step/dir).
 ## Installing The Firmware
 
 Download the pre-built image for your ESP32-S3 board from
-[OSSM Firmware v2.2.7](https://github.com/kinkyGameIndustry/ossm/releases/tag/v2.2.7).
+[OSSM Firmware v2.7.7](https://github.com/kinkyGameIndustry/ossm-next-gen/releases/tag/v2.7.7).
 The [web flashing guide](docs/web-flashing.md) shows how to upload it over USB and
 configure Wi-Fi from Android or iPhone.
 
-**Coming from v2.0.0 or older?** Flash v2.2.7 once over USB. It brings a new partition table with
+**Coming from v2.0.0 or older?** Flash v2.7.7 once over USB. It brings a new partition table with
 two firmware slots, which only a USB flash can write. After that,
 [updates go over WiFi](docs/websocket-telemetry.md#firmware-updates).
 
@@ -114,8 +114,7 @@ two firmware slots, which only a USB flash can write. After that,
 2. Connect a remote, e.g. press *Connect* on the M5 remote.
 3. Set speed, depth and stroke, choose a pattern and press start. The first start **homes**
    the machine (LED purple): it moves to find its zero point, then plays (LED green).
-4. Stop switches the motor off and sets the speed to 0, so the next start begins slowly. The
-   next start homes again.
+4. **Motor off** disables the motor and resets speed. The next start can reuse calibration if the drive retained its zero point. Otherwise the machine moves to calibrate again.
 
 ### Settings
 
@@ -158,7 +157,8 @@ viewer's *Preview* tab.
 ## 🆕 WiFi, Live Viewer And Apps
 
 Everything below needs a build with `OSSM_WEBSOCKET=1`. The full description, with every
-message, is in [docs/websocket-telemetry.md](docs/websocket-telemetry.md).
+message, is in [docs/websocket-telemetry.md](docs/websocket-telemetry.md). What the remote and apps
+share about the machine's state and operator is in [docs/device-link.md](docs/device-link.md).
 
 ### Getting The Machine On Your WiFi
 
@@ -169,7 +169,7 @@ precedence over credentials supplied at build time.
 |---|---|
 | **[Pairing helper](docs/web-flashing.md#pair-after-flashing)** | Open the downloaded HTML file in Chrome or Edge. Use Bluetooth to set up Wi-Fi and pair Live, or read the pairing details over USB. |
 | **Improv via BLE** | With the machine stationary and Bluetooth available, select the OSSM in Home Assistant's **Improv via BLE** integration or another Improv client. Choose the network and submit its password. |
-| **M5 remote** | Configure the network on the [compatible remote](https://github.com/kinkyGameIndustry/OSSM-M5-Remote/tree/home-wifi-channel), select **WiFi** and press **Save**. The remote uses the router's channel for ESP-NOW. |
+| **M5 remote** | On the [compatible remote](https://github.com/kinkyGameIndustry/OSSM-M5-Remote/tree/home-wifi-channel): **Menu → WiFi → Add WiFi**, and scan its QR code with a phone. The remote sets up both and follows the machine's channel for ESP-NOW. |
 | **Build settings** | Set `OSSM_WIFI_SSID` and `OSSM_WIFI_PASSWORD` in `.env` before flashing. |
 
 **Improv sends Wi-Fi credentials over an unencrypted Bluetooth link.** Use it in a trusted
@@ -217,7 +217,7 @@ start homing. Check the travel path and settings before touching the drawing.
    give a range of 40–70% of travel.
 3. Release to send the final target. The machine can finish moving to it and hold there.
    **Pause** interrupts motion while keeping calibration. **Start** starts the selected
-   pattern. **Stop** disables the motor and the next start requires homing.
+   pattern. **Motor off** disables the motor. The next start may recalibrate if the zero point was lost.
 
 <img src="docs/images/websocket-telemetry/6-phone.png" alt="Touch controls in Live" width="300">
 
@@ -226,6 +226,7 @@ start homing. Check the travel path and settings before touching the drawing.
 | | |
 |---|---|
 | **Access key** | Every viewer and app needs the machine's access key. The machine makes it at its first start and keeps it. Without it the connection is refused |
+| **Paired apps** | 🆕 With an M5 remote an app gets its own key after you compare a code on both screens. It only watches until you allow control on the remote, and can be forgotten separately ([details](docs/websocket-telemetry.md#paired-apps)). ⚠️ Not tested on hardware yet. |
 | **Encryption** | After a handshake that proves the key (the key itself is never sent), every message is encrypted and authenticated (ChaCha20-Poly1305) |
 | **Control code** | Only one WebSocket client can control the machine at a time. If it disconnects or stays silent for two seconds, the firmware pauses motion and releases control. |
 
@@ -302,7 +303,7 @@ never in red. Without WiFi in the build, the LED behaves exactly as above.
 | One cyan blip every second | Joining the home WiFi. |
 | Steady cyan for one second | Just joined the home WiFi; after that only the machine's color shows. |
 | Two cyan blips every three seconds | The home WiFi could not be joined within 30 seconds: direct mode while waiting to retry. |
-| One white blip every two seconds | A remote may send WiFi settings now (while stationary during the first two minutes or while home Wi-Fi is unavailable). WiFi blips take precedence. |
+| One white blip every two seconds | A remote may send WiFi settings now (while stationary during the first two minutes, after a remote asked for it, or while home Wi-Fi is unavailable). WiFi blips take precedence. |
 | Slowly breathing (dimming and brightening) | An app or the viewer is in control and can move the machine. Shown in every state, in the state's own color. |
 
 Too bright? Build with `OSSM_LED_BRIGHTNESS` set from 1 to 255 (default 255), e.g. in `.env`:

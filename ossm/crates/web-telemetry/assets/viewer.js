@@ -10,11 +10,56 @@ const LATE_WINDOW = 500;    // samples (5 s) for the lateness estimate
 const LIVE_WINDOW_S = 10;
 const $ = id => document.getElementById(id);
 const S = {
-  mode: "live", units: "rel", delay: 150, late: [], delayT: 0, series: {p: true, v: false, a: false},
+  mode: "live", units: "abs", delay: 150, late: [], delayT: 0, series: {p: true, v: false, a: false},
   preview: {...DEFAULTS}, device: null, duration: DEFAULTS.duration,
   info: {minPosition: 10, maxPosition: 190, rateHz: 100, patterns: [{idx: 0, name: "Simple Stroke", description: ""}]},  live: [], offset: null, count: 0, rateT: performance.now(), connected: false,
   expected: null, recorder: null, ws: null, control: false, code: null, lastPing: 0, authRetries: 0, notice: null, lastSet: 0, playing: false, playT: 0, lastFrame: performance.now(),
 };
+// ---- What the OSSM last said (docs/device-link.md) ----
+// machineView is pure: scripts/test-live.cjs cuts it out between these markers.
+// <machine-view>
+const STALE_MS = 3000;
+const FAULTY = "fault", UNKNOWN = "unknown";
+/**
+ * The machine state and the operator, from the last messages of this connection.
+ * link: {hello, machine, status, state, at: {<type>: time received}}, times like `now` in ms.
+ * Unknown until the first status, and when the last one is too old.
+ */
+function machineView(link, now) {
+  const unknown = {state: UNKNOWN, operator: "free", you: false, fault: null, moving: false};
+  // A negative age: the clock was set back, so the age is not known either
+  const fresh = type => { const age = now - link.at[type]; return !!link[type] && age >= 0 && age <= STALE_MS; };
+  if (link.hello?.features?.includes("machine")) {
+    const m = link.machine;
+    if (!fresh("machine") || !["ready", "homing", "active", "paused", FAULTY].includes(m.state)) return unknown;
+    const operator = ["free", "m5", "ble", "viewer", "ost", "app"].includes(m.operator) ? m.operator : "app";
+    return {state: m.state, operator, you: !!m.you, fault: m.fault ?? null, moving: !!m.moving};
+  }
+  // Older firmware
+  if (!fresh("status") || !fresh("state")) return unknown;
+  const {motor, homing, fault, control} = link.status, engine = link.state.engine;
+  const moving = motor === "moving" || motor === "stopping";
+  return {
+    state: fault || homing === "failed" ? FAULTY
+      : engine === "homing" || homing === "homing" ? "homing"
+      : engine === "playing" || engine === "manual" || moving ? "active"
+      : engine === "paused" ? "paused" : "ready",
+    operator: control === "you" ? "viewer" : control === "other" ? "app" : "free",
+    you: control === "you",
+    fault: fault || (homing === "failed" ? "homing_failed" : null),
+    moving,
+  };
+}
+// </machine-view>
+// Date.now also counts the time a phone was asleep, performance.now may not
+const view = () => machineView(S.link, Date.now());
+const known = () => view().state !== UNKNOWN;
+const noLink = () => ({hello: null, machine: null, status: null, state: null, at: {}});
+S.link = noLink();
+const canControl = () => S.control && S.connected && !ota.busy && !S.stopPending && known();
+const lockedText = what => S.control && S.connected ? "Waiting for the status of the OSSM." : "Unlock controls to " + what + ".";
+const isLockedText = text => /^(Unlock|Waiting for)/.test(text);
+const OPERATORS = {free: "Nobody", m5: "M5 remote", ble: "Bluetooth remote", viewer: "Another viewer", ost: "OSSM Streaming Tools", app: "Another app"};
 const span = () => S.info.maxPosition - S.info.minPosition;
 const settings = () => S.mode === "live" && S.device ? S.device : S.preview;
 try { const u = localStorage.getItem("ossm-units"); if (u === "abs" || u === "rel") S.units = u; } catch (e) {}
@@ -67,7 +112,7 @@ $("theme").onclick=()=>{
   root.classList.toggle("light"); renderTheme();
   try { localStorage.setItem("ossm-theme",root.classList.contains("light")?"light":"dark"); } catch {}
 };
-const titles={presets:"Presets",safety:"Safety limits",resistance:"Torque · Advanced",access:"Pair OSSM",debug:"Debug",graphs:"Motion graph",options:"Settings",firmware:"Firmware"};
+const titles={presets:"Presets",name:"Name of the OSSM",safety:"Safety limits",resistance:"Torque · Advanced",tuning:"Motor tuning",access:"Pair OSSM",debug:"Debug",graphs:"Motion graph",options:"Settings",firmware:"Firmware"};
 function openPanel(id) {
   $("heading").textContent=titles[id];
   for(const name of Object.keys(titles)) $(name+"Panel").hidden=id!==name;
@@ -77,7 +122,9 @@ function openPanel(id) {
     else loadSim();
   }
   if (id === "resistance") { $("trackingMessage").textContent=""; renderResistance(); }
+  if (id === "tuning") { endTest(); wiz = null; $("tuneMessage").textContent=""; renderTuning(); }
   if (id === "safety") { safetyDraft = null; $("safetyMessage").textContent = ""; renderSafety(); }
+  if (id === "name") { $("ownName").value = S.name?.own || ""; $("nameMessage").textContent = ""; renderName(); }
   if (id === "presets") { $("presetMessage").textContent = ""; renderPresets(); }
   $(id+"Panel").scrollTop=0;
   $("close").focus();
@@ -108,9 +155,9 @@ const RES_SLIDERS = {
   rspeed: {name: "Retry speed", min: 5, max: 60, value: v => v + " mm/s", box: "advRetry"},
   creep: {name: "Creep per stroke", hint: "with Shorter stroke", min: 0, max: 10, value: v => v ? v + " mm" : "off", box: "advAfter"},
   detect: {name: "React after", min: 100, max: 1000, step: 50, value: v => v + " ms", box: "advDetect"},
-  output: {name: "Force", min: 5, max: 100, value: v => v + "%", box: "resFaders"},
+  output: {name: "Force", min: 1, max: 100, value: v => v + "%", box: "resFaders"},
   accel: {name: "Recovery acceleration", min: 50, max: 300, step: 10, value: v => v + " mm/s²", box: "advMotor"},
-  error: {name: "Position error", min: 2, max: 10, value: v => v + " mm", box: "advMotor"},
+  error: {name: "Position error", hint: "beyond normal trailing", min: 2, max: 10, value: v => v + " mm", box: "advMotor"},
 };
 for (const [k, d] of Object.entries(RES_SLIDERS))
   $(d.box).insertAdjacentHTML("beforeend", '<div class="fader"><label class="row" for="r_' + k + '"><span>' + d.name +
@@ -121,7 +168,7 @@ for (const name of [...Object.keys(PROFILES), "Custom"])
 const profileOf = t => Object.keys(PROFILES).find(n => PROFILE_KEYS.every(k => PROFILES[n][k] === t[k])) || "Custom";
 // Values just set here, shown until the machine confirms them
 const trackingEdit = {values: {}, at: 0, timer: null, pending: {}};
-const resAllowed = () => S.mode === "live" && S.control && S.connected && !ota.busy && !!S.tracking;
+const resAllowed = () => S.mode === "live" && canControl() && !!S.tracking;
 function setTracking(values) {
   if (!resAllowed()) return;
   Object.assign(trackingEdit.values, values);
@@ -208,16 +255,287 @@ function renderResistance() {
     fillRange(input);
     $("r_" + k + "Val").value = d.value(t[k]);
   }
-  if (!allowed) $("trackingMessage").textContent = "Unlock controls to make changes.";
-  else if ($("trackingMessage").textContent.startsWith("Unlock")) $("trackingMessage").textContent = "";
+  if (!allowed) $("trackingMessage").textContent = lockedText("make changes");
+  else if (isLockedText($("trackingMessage").textContent)) $("trackingMessage").textContent = "";
 }
+// ---- Motor tuning, see tuning.rs ----
+// S.tuning stays null with firmware that does not send it.
+S.tuning = null;
+// The baseline, as Settings::DEFAULT in tuning.rs
+const TUNE_NORMAL = {rate: 200, soft: 0, accel: 50000, ff: -1, speedP: 60, speedI: 100, positionP: 25};
+const gainText = i => v => v + "%" + (S.tuning?.own ? " · " + (v === 100 ? S.tuning.own[i] : Math.round(S.tuning.own[i] * v / 100)) : "");
+const TUNE_SLIDERS = {
+  soft: {name: "Softer turns", min: 0, max: 100, step: 5, value: v => v ? v + "%" : "off", box: "tuneTurns"},
+  accel: {name: "Motor acceleration", min: 15000, max: 50000, step: 1000, value: v => (v / 1000) + "k rpm/s", box: "tuneFollowFaders"},
+  ff: {name: "Feedforward", min: 0, max: 98, value: v => v + "%", box: "tuneFollowFaders"},
+  positionP: {name: "Position gain", min: 25, max: 200, step: 5, value: gainText(2), box: "tuneBox_positionP"},
+  speedP: {name: "Speed gain", min: 25, max: 200, step: 5, value: gainText(0), box: "tuneBox_speedP"},
+  speedI: {name: "Integration time", hint: "higher is softer", min: 50, max: 400, step: 10, value: gainText(1), box: "tuneBox_speedI"},
+};
+for (const [k, d] of Object.entries(TUNE_SLIDERS))
+  $(d.box).insertAdjacentHTML("beforeend", '<div class="fader" id="t_' + k + 'Row"><label class="row" for="t_' + k + '"><span>' + d.name +
+    (d.hint ? ' <span class="hint">· ' + d.hint + '</span>' : '') + '</span><output id="t_' + k + 'Val" for="t_' + k + '"></output></label>' +
+    '<div class="range"><input type="range" id="t_' + k + '" min="' + d.min + '" max="' + d.max + '" step="' + (d.step || 1) + '" aria-label="' + d.name + '"></div></div>');
+// Values just set here, shown until the machine confirms them
+const tuneEdit = {values: {}, at: 0, timer: null, pending: {}};
+const tuneAllowed = () => canControl() && !!S.tuning;
+function setTuning(values) {
+  if (!tuneAllowed()) return;
+  if (Object.entries(values).some(([k, v]) => S.tuning[k] !== v)) wizLag = newLag(lagOf(wizLag) ?? wizLag.before);
+  for (const target of [tuneEdit.values, tuneEdit.pending, S.tuning]) Object.assign(target, values);
+  tuneEdit.at = Date.now();
+  $("tuneMessage").textContent = "";
+  if (!tuneEdit.timer) tuneEdit.timer = setTimeout(() => {
+    if (tuneAllowed()) send({type: "tuning", ...tuneEdit.pending});
+    tuneEdit.pending = {};
+    tuneEdit.timer = null;
+  }, 100);
+  renderTuning();
+}
+function tuningState(m) {
+  if (Date.now() - tuneEdit.at < 600) return {...m, ...tuneEdit.values};
+  tuneEdit.values = {};
+  return m;
+}
+// A change made by hand ends comparing with the values before it
+const tune = values => { if (wiz) wiz.other = null; setTuning(values); };
+for (const k of Object.keys(TUNE_SLIDERS)) $("t_" + k).oninput = e => tune({[k]: +e.target.value});
+$("tuneRate").onclick = e => { const v = e.target.closest("button")?.dataset.v; if (v) tune({rate: +v}); };
+// Starts low: at 100 positions per second a lot of feedforward can be louder
+$("tuneFollow").onclick = e => {
+  const v = e.target.closest("button")?.dataset.v;
+  if (v && (v === "ff") !== (S.tuning?.ff >= 0)) tune({ff: v === "ff" ? 30 : -1});
+};
+$("tuneReset").onclick = () => setTuning(TUNE_NORMAL);
+$("tuneSave").onclick = () => saveTuning();
+// Together with the values shown, also when the last change was not sent yet
+function saveTuning(values = {}) {
+  if (!tuneAllowed()) return;
+  // Stands still, so it can be written right away
+  endTest();
+  const t = S.tuning;
+  for (const k of Object.keys(TUNE_NORMAL)) if (!(k in values)) values[k] = t[k];
+  setTuning(values);
+  clearTimeout(tuneEdit.timer); tuneEdit.timer = null; tuneEdit.pending = {};
+  $("tuneMessage").textContent = "Saving…";
+  send({type: "tuning", ...values, save: true});
+}
+function tuningReply(m) {
+  if (m.saved) {
+    if (wiz && $("sheet").open && !$("tuningPanel").hidden) openPanel("tuning");
+    // Written to its memory only while the rod stands still
+    $("tuneMessage").textContent = view().state !== "ready"
+      ? "The OSSM saves this as soon as the machine stops. Do not cut the power before that."
+      : "Saved. The OSSM keeps this after a restart and an update.";
+  } else if (!m.ok) $("tuneMessage").textContent = m.reason === "store_failed" ? "Could not be saved. It applies until a restart." : "Not applied.";
+}
+
+// The guide: one setting per step, from the least effect on the movement to
+// the most. It uses the controls of the panel itself.
+const TUNE_STEPS = [
+  {tune: "rate", keys: ["rate"], has: t => t.rates.length, effect: "Does not change the movement, only makes it finer",
+    text: "How often the motor gets a new position. More often means smaller steps, so it runs smoother and usually quieter."},
+  {tune: "follow", keys: ["accel", "ff"], has: t => t.own, effect: "Rounds off the steps, hardly noticeable down to 45k",
+    text: "How the motor goes from one position to the next. A little lower takes the edge off. Much lower makes fast strokes and stopping gentler too."},
+  {tune: "speedP", keys: ["speedP"], has: t => t.own, effect: "Little effect on the movement, a lot on the sound",
+    text: "How hard the motor corrects its speed. Lower often takes away ticking and hiss."},
+  {tune: "speedI", keys: ["speedI"], has: t => t.own, effect: "Some effect: gives a little more under load",
+    text: "How quickly the motor builds up force when it falls behind. Higher is softer. 100% is fine for most machines."},
+  {tune: "positionP", keys: ["positionP"], has: t => t.own, effect: "Clear effect: the rod trails further behind",
+    text: "How tightly the rod follows. Lower is softer and quieter. If Torque sees resistance that is not there, or the rod feels loose, raise it."},
+  {tune: "soft", keys: ["soft"], has: () => true, effect: "The most effect: changes how strokes feel",
+    text: "Turns around more gradually at both ends. Short fast strokes then no longer reach their full speed."},
+];
+// step: -1 is the introduction, the number of steps is the summary.
+// before: the values when this step was opened. other: what Compare switches to.
+let wiz = null;
+const standard = step => Object.fromEntries(step.keys.map(k => [k, TUNE_NORMAL[k]]));
+const wizSteps = () => TUNE_STEPS.filter(s => S.tuning && s.has(S.tuning));
+const picked = keys => Object.fromEntries(keys.map(k => [k, S.tuning[k]]));
+function wizGo(step) {
+  wiz = {step, before: S.tuning ? picked(Object.keys(TUNE_NORMAL)) : {}, other: null};
+  $("tuneMessage").textContent = "";
+  $("tuningPanel").scrollTop = 0;
+  renderTuning();
+}
+function startGuide() { openPanel("tuning"); wizGo(-1); }
+// Once per visit, on a machine that was never tuned
+let wizOffered = false;
+function offerGuide() {
+  if (wizOffered || S.tuning?.stored !== "none" || !tuneAllowed() || S.mode !== "live" || document.querySelector("dialog[open]")
+    || view().state !== "ready") return;
+  wizOffered = true;
+  startGuide();
+}
+$("wizStart").onclick = startGuide;
+$("wizNext").onclick = () => { if (wiz.step >= wizSteps().length) saveTuning(); else wizGo(wiz.step + 1); };
+$("wizBack").onclick = () => { if (wiz.step < 0) $("sheet").close(); else wizGo(wiz.step - 1); };
+$("wizKeep").onclick = () => saveTuning({...TUNE_NORMAL});
+$("wizSuggest").onclick = () => tune(standard(wizSteps()[wiz.step]));
+$("wizCompare").onclick = () => {
+  const keys = wizSteps()[wiz.step].keys, now = picked(keys);
+  const back = wiz.other;
+  setTuning(back || Object.fromEntries(keys.map(k => [k, wiz.before[k]])));
+  wiz.other = back ? null : now;
+  renderTuning();
+};
+// Test strokes: after a restart depth, stroke and speed are 0, so the guide
+// brings its own. What was set before comes back when the guide ends.
+const TEST_STROKES = {depth: 60, stroke: 40, speed: 25, sensation: 0};
+let wizTest = null;
+const testRuns = () => !!wizTest && ["active", "homing"].includes(view().state);
+const testPattern = () => (S.info.patterns.find(p => p.name === "Simple Stroke") || S.info.patterns[0])?.idx;
+function setMotion(values) {
+  const set = {};
+  for (const [k, v] of Object.entries(values)) { S.device[k] = Math.min(v, cap(k)); set[k] = S.device[k] / 100; delete pendingSet[k]; }
+  S.lastSet = Date.now();
+  send({type: "set", ...set});
+}
+$("wizToggle").onclick = () => {
+  if (!tuneAllowed() || !S.device || S.mode !== "live") return;
+  if (testRuns()) return send({type: "pause"});
+  if (!wizTest) {
+    wizTest = {};
+    for (const k of SLIDERS) wizTest[k] = S.device[k];
+    setMotion(TEST_STROKES);
+  }
+  S.selected = null;
+  send({type: "play", pattern: testPattern()});
+  wizLag = newLag();
+  renderControls();
+};
+function endTest() {
+  if (!wizTest) return;
+  const before = wizTest, runs = testRuns();
+  wizTest = null;
+  if (!S.control || !S.connected || !S.device) return;
+  if (runs) send({type: "pause"});
+  setMotion(before);
+  renderControls();
+}
+$("sheet").addEventListener("close", () => { endTest(); wiz = null; });
+for (const [id, k] of [["wizSpeed", "speed"], ["wizStroke", "stroke"]])
+  $(id).oninput = e => { $(k).value = e.target.value; $(k).dispatchEvent(new Event("input")); };
+// How far the rod trails what is asked, on average: with Torque on the
+// machine measures it. Starts over with every change, once that has settled.
+const newLag = before => ({sum: 0, n: 0, from: performance.now() + 2000, before});
+let wizLag = newLag();
+const lagOf = lag => lag.n >= 200 ? lag.sum / lag.n : null;
+function countLag(m) {
+  if (!wiz || !testRuns() || m.errorMm == null || m.recovering || m.phase !== "moving" || performance.now() < wizLag.from) return;
+  wizLag.sum += Math.abs(m.errorMm); wizLag.n++;
+  if (wizLag.n % 100 === 0) renderTuning();
+}
+// Whether the motor already has the value: changes to it wait for a turn
+function tuneArrived(step, t) {
+  if (step.tune === "follow") return t.ramp === (t.ff >= 0 ? 60000 + t.ff : t.accel);
+  const i = ["speedP", "speedI", "positionP"].indexOf(step.tune);
+  return i < 0 || !t.now || t[step.tune] === 100 && t.now[i] === t.own[i] || Math.abs(t.now[i] - t.own[i] * t[step.tune] / 100) < 2;
+}
+function liveText(step, t) {
+  if (!known()) return "The status of the OSSM is unknown.";
+  if (S.device?.engine === "homing") return "Finding the end stops first…";
+  if (!testRuns()) return "Nothing moves yet. Start moves the rod back and forth over about " + Math.round(span() * (wizTest ? S.device.stroke : TEST_STROKES.stroke) / 100) + " mm. Keep the rod free.";
+  if (S.device.speed < 1 || S.device.stroke < 1) return "Speed or stroke is 0: raise it below to see it move.";
+  if (step && !tuneArrived(step, t)) return "The motor takes this change over at a turn…";
+  const lag = lagOf(wizLag);
+  return "Running with these settings: listen and feel." + (lag == null ? "" : " The rod trails by " + lag.toFixed(1) + " mm"
+    + (wizLag.before == null ? "." : ", before this change " + wizLag.before.toFixed(1) + " mm."));
+}
+function renderGuide(t, allowed) {
+  const steps = wizSteps(), step = wiz ? steps[wiz.step] : null, end = wiz && wiz.step >= steps.length;
+  $("heading").textContent = wiz ? "Motor guide" : titles.tuning;
+  for (const id of ["wizHead", "wizNav"]) $(id).hidden = !wiz;
+  for (const id of ["tuneIntro", "wizStart", "tuneSave", "tuneReset"]) $(id).hidden = !!wiz;
+  for (const box of document.querySelectorAll("[data-tune]")) {
+    const s = TUNE_STEPS.find(s => s.tune === box.dataset.tune);
+    box.hidden = wiz ? step !== s : !s.has(t);
+  }
+  $("tuneGainTitle").hidden = !!wiz || !t.own;
+  $("tuneGainHint").hidden = !t.own || (wiz ? !["speedP", "speedI", "positionP"].includes(step?.tune) : false);
+  $("tuneFollowHint").hidden = !!wiz && t.ff < 0;
+  $("wizTry").hidden = !step; $("wizSummary").hidden = !end; $("wizKeep").hidden = wiz?.step !== -1;
+  $("wizDrive").hidden = $("wizMove").hidden = !step && !end;
+  const stored = t.stored === "same";
+  $("tuneSave").disabled = !allowed || stored;
+  $("tuneSave").textContent = stored ? "Saved" : "Save on the OSSM";
+  $("wizStart").disabled = !allowed;
+  if (!wiz) return;
+  $("wizNext").disabled = $("wizKeep").disabled = !allowed;
+  $("wizStep").textContent = step ? "Step " + (wiz.step + 1) + " of " + steps.length : end ? "Done" : "Make your OSSM run smoother and quieter";
+  $("wizImpact").textContent = step ? step.effect : "";
+  $("wizImpact").hidden = !step;
+  $("wizText").textContent = step ? step.text : end
+    ? "These are your settings. Save them to keep them after a restart or an update. You can run this guide again from Settings."
+    : steps.length + " short steps, from the least effect on the movement to the most. The guide moves the rod with slow test strokes, once you press “Start test strokes”. Keep the rod free and nobody on the machine, then listen and feel what each change does.";
+  $("wizBack").textContent = wiz.step < 0 ? "Later" : "Back";
+  $("wizNext").textContent = wiz.step < 0 ? "Begin" : end ? "Save on the OSSM" : "Next";
+  if (step) {
+    const same = keys => keys.every(k => wiz.before[k] === t[k]);
+    const suggest = Object.entries(standard(step));
+    $("wizSuggest").textContent = "Standard: " + (step.tune === "rate" ? TUNE_NORMAL.rate : step.tune === "follow" ? TUNE_NORMAL.accel / 1000 + "k" : TUNE_NORMAL[step.tune] ? TUNE_NORMAL[step.tune] + "%" : "off");
+    $("wizSuggest").disabled = !allowed || suggest.every(([k, v]) => t[k] === v);
+    $("wizCompare").textContent = wiz.other ? "Back to the new value" : "Compare with before";
+    $("wizCompare").setAttribute("aria-pressed", !!wiz.other);
+    $("wizCompare").disabled = !allowed || (!wiz.other && same(step.keys));
+  }
+  if (end) {
+    const text = s => s.tune === "rate" ? t.rate : s.tune === "follow" && t.ff >= 0 ? "feedforward " + t.ff + "%" : TUNE_SLIDERS[s.keys[0]].value(t[s.keys[0]]);
+    const name = s => s.tune === "rate" ? "Positions per second" : s.tune === "follow" ? "Motor follows" : TUNE_SLIDERS[s.keys[0]].name;
+    $("wizSummary").innerHTML = steps.map(s => '<div class="row"><span>' + name(s) + '</span><output>' + text(s) + '</output></div>').join("");
+  }
+  for (const [id, k] of [["wizSpeed", "speed"], ["wizStroke", "stroke"]]) {
+    const own = $(id), main = $(k);
+    own.max = main.max; own.disabled = main.disabled || !wizTest;
+    if (document.activeElement !== own || own.disabled) own.value = wizTest ? main.value : TEST_STROKES[k];
+    fillRange(own);
+    $(id + "Val").value = wizTest ? $(k + "Val").value : TEST_STROKES[k] + "%";
+  }
+  label("wizToggle", testRuns() ? "pause" : "play", testRuns() ? "Pause" : wizTest ? "Go on" : "Start test strokes");
+  $("wizToggle").className = testRuns() ? "secondary" : "primary";
+  $("wizToggle").disabled = !allowed || S.mode !== "live" || !S.device || !canStart(view());
+  $("wizLive").textContent = liveText(step, t);
+}
+function renderTuning() {
+  const t = S.tuning;
+  $("tuningOption").hidden = !t;
+  if (!t || $("tuningPanel").hidden) return;
+  if (wiz && wiz.step > wizSteps().length) wiz.step = wizSteps().length;
+  const allowed = tuneAllowed(), ff = t.ff >= 0;
+  if ($("tuneRate").children.length !== t.rates.length)
+    $("tuneRate").innerHTML = t.rates.map(r => '<button data-v="' + r + '">' + r + '</button>').join("");
+  for (const b of $("tuneRate").children) { b.setAttribute("aria-pressed", +b.dataset.v === t.rate); b.disabled = !allowed; }
+  $("tuneRateNow").textContent = !t.rates.length ? "This board has a fixed rate."
+    : t.tooFast ? t.rate + " is too fast for this machine: running at " + t.rateNow + "."
+    : t.rateNow === t.rate ? "Running at " + t.rateNow + "."
+    : torqueOn() ? "Running at " + t.rateNow + ": Torque also reads the motor's position, which leaves no time for more."
+    : "Running at " + t.rateNow + ". The higher rate starts with the next move.";
+  for (const b of $("tuneFollow").children) { b.setAttribute("aria-pressed", (b.dataset.v === "ff") === ff); b.disabled = !allowed; }
+  $("t_accelRow").hidden = ff; $("t_ffRow").hidden = !ff;
+  $("tuneFollowHint").textContent = ff
+    ? "The motor follows every position directly. More feedforward means less lag. Start low, and use 200 positions per second."
+    : "Lower rounds off the steps between positions. Below 45k, fast strokes and stopping also get gentler.";
+  for (const [k, d] of Object.entries(TUNE_SLIDERS)) {
+    const input = $("t_" + k), value = Math.max(d.min, t[k]);
+    if (document.activeElement !== input || !allowed || +input.value !== value) input.value = value;
+    input.disabled = !allowed;
+    fillRange(input);
+    $("t_" + k + "Val").value = d.value(value);
+  }
+  $("tuneReset").disabled = !allowed || Object.entries(TUNE_NORMAL).every(([k, v]) => t[k] === v);
+  renderGuide(t, allowed);
+  if (t.failed) $("tuneMessage").textContent = "The motor did not accept a change. Stop and start again to retry.";
+  else if (!allowed) $("tuneMessage").textContent = lockedText("make changes");
+  else if (isLockedText($("tuneMessage").textContent) || $("tuneMessage").textContent.startsWith("The motor did")) $("tuneMessage").textContent = "";
+}
+
 // ---- Safety limits: the most the machine may do, set per machine ----
 // In percent of the machine's maxima. S.limits stays null with firmware
 // that does not send them.
 const LIMITS = {
   speed: {name: "Max speed", min: 5, value: v => S.units === "abs" ? Math.round(v * S.info.maxVelocity / 100) + " mm/s" : v + "%"},
-  depth: {name: "Max depth", min: 10, value: v => S.units === "abs" ? Math.round(v * span() / 100) + " mm" : v + "%"},
-  stroke: {name: "Max stroke", min: 5, value: v => S.units === "abs" ? Math.round(v * span() / 100) + " mm" : v + "%"},
+  depth: {name: "Max depth", min: 10, value: v => S.units === "abs" && span()>0 ? Math.round(v * span() / 100) + " mm · " + v + "%" : v + "%"},
+  stroke: {name: "Max stroke", min: 5, value: v => S.units === "abs" && span()>0 ? Math.round(v * span() / 100) + " mm · " + v + "%" : v + "%"},
   acceleration: {name: "Max acceleration", min: 5, value: v => v + "%"},
 };
 for (const [k, d] of Object.entries(LIMITS))
@@ -228,7 +546,7 @@ for (const [k, d] of Object.entries(LIMITS))
 let safetyDraft = null;
 // The limit on a main slider: only in Live, where the machine applies it
 const cap = k => S.mode === "live" && S.limits ? S.limits[k] : 100;
-const safetyAllowed = () => S.control && S.connected && !ota.busy && !!S.limits;
+const safetyAllowed = () => canControl() && !!S.limits;
 function renderSafety() {
   $("safetyOption").hidden = !S.limits;
   if (!S.limits) return;
@@ -242,8 +560,8 @@ function renderSafety() {
   }
   const changed = !!safetyDraft && Object.keys(LIMITS).some(k => safetyDraft[k] !== S.limits[k]);
   $("safetySave").disabled = !allowed || !changed;
-  if (!allowed) $("safetyMessage").textContent = "Unlock controls to change the limits.";
-  else if ($("safetyMessage").textContent.startsWith("Unlock")) $("safetyMessage").textContent = "";
+  if (!allowed) $("safetyMessage").textContent = lockedText("change the limits");
+  else if (isLockedText($("safetyMessage").textContent)) $("safetyMessage").textContent = "";
 }
 for (const k of Object.keys(LIMITS)) $("l_" + k).oninput = e => {
   if (!safetyAllowed()) return;
@@ -270,10 +588,111 @@ function limitsReply(m) {
   renderSafety();
 }
 
+// ---- The machine's name ----
+// {own: "" when it has none of its own, usual: the one it has by itself}
+S.name = null;
+function setName(name, own) {
+  const id = S.info.device?.id || "", usual = "OSSM " + id.slice(-4).toUpperCase();
+  S.name = id ? {own: own ? name : "", usual} : null;
+  $("deviceName").textContent = name || "OSSM";
+  $("nameOption").hidden = !S.info.features?.includes("name");
+  renderName();
+}
+// As the OSSM checks it: what an M5 remote can show
+const goodName = text => /^[ -~]{0,20}$/.test(text) && !/["\\]/.test(text);
+function renderName() {
+  if (!S.name) return;
+  const allowed = canControl(), text = $("ownName").value.trim();
+  $("ownName").disabled = !allowed;
+  $("ownName").placeholder = S.name.usual;
+  $("nameHint").textContent = goodName(text) ? "Up to 20 letters, digits and signs. Empty: " + S.name.usual + "."
+    : "Only letters without accents, digits and simple signs. No quotes.";
+  $("nameSave").disabled = !allowed || !goodName(text) || text === S.name.own;
+  if (!allowed) $("nameMessage").textContent = lockedText("change the name");
+  else if (isLockedText($("nameMessage").textContent)) $("nameMessage").textContent = "";
+}
+$("ownName").oninput = () => { $("nameMessage").textContent = ""; renderName(); };
+$("namePanel").onsubmit = e => {
+  e.preventDefault();
+  if ($("nameSave").disabled) return;
+  send({type: "name", name: $("ownName").value.trim()});
+  $("nameSave").disabled = true;
+  $("nameMessage").textContent = "Saving…";
+};
+
+// ---- A slider that is held by a limit ----
+// The first try to go above it says which limit that is, the next one within
+// LIMIT_TRIES_MS asks whether to raise it. No confirm(): that would also stop
+// the heartbeat, and STOP has to keep working.
+const LIMIT_TRIES_MS = 10000;
+let limitAsk = null, limitTry = {k: "", at: -LIMIT_TRIES_MS}, limitTimer = 0;
+// Not from under a running machine: the OSSM refuses that too
+const runs = () => ["playing", "manual", "homing"].includes(S.device?.engine);
+function heldBy(k) {
+  if (k === "speed" && speedLimit() < cap(k) && !(S.device?.engine === "manual" && S.selected == null)) return {k, force: true, at: speedLimit()};
+  return cap(k) < 100 ? {k, at: cap(k), to: cap(k) > 90 ? 100 : cap(k) + 10} : null;
+}
+function limitReached(k) {
+  const held = S.mode === "live" && canControl() && heldBy(k);
+  if (!held) return;
+  const again = limitTry.k === k && performance.now() - limitTry.at < LIMIT_TRIES_MS;
+  limitTry = {k, at: performance.now()};
+  limitAsk = {...held, ask: again};
+  renderLimitAsk();
+}
+function closeLimitAsk() { limitAsk = null; renderLimitAsk(); }
+function renderLimitAsk() {
+  const a = limitAsk, box = $("limitAsk");
+  clearTimeout(limitTimer);
+  box.hidden = !a;
+  if (!a) return;
+  const name = {speed: "Speed", depth: "Depth", stroke: "Stroke"}[a.k];
+  $("limitTitle").textContent = name + " limit: " + a.at + "%";
+  $("limitText").textContent = a.said || (a.force
+    ? "With Torque on, Force " + (S.tracking.output ?? 100) + "% allows at most " + a.at + "% of the speed. More Force also pushes harder."
+    : "Set in the OSSM, for every app and remote." + (!a.ask ? "" : runs() ? " Stop the machine first to raise it." : " Keep this limit, or raise it to " + a.to + "%?"));
+  $("limitKeys").hidden = !a.ask;
+  $("limitRaise").hidden = !!a.force || !!a.said;
+  $("limitRaise").disabled = runs() || !!a.busy;
+  $("limitRaise").textContent = "Raise to " + a.to + "%";
+  $("limitKeep").textContent = a.force || a.said ? "OK" : "Keep " + a.at + "%";
+  if (!a.ask) limitTimer = setTimeout(closeLimitAsk, 5000);
+}
+$("limitKeep").onclick = () => { limitTry.at = -LIMIT_TRIES_MS; closeLimitAsk(); };
+$("limitRaise").onclick = () => {
+  if (!canControl() || !limitAsk?.to || runs()) return;
+  limitAsk.busy = true;
+  send({type: "limits", [limitAsk.k]: limitAsk.to / 100});
+  renderLimitAsk();
+};
+// The answer to that, else false
+function limitRaised(m) {
+  if (!limitAsk?.busy) return false;
+  if (m.ok) closeLimitAsk();
+  else {
+    limitAsk = {...limitAsk, busy: false, said: {moving: "Not raised: the machine still moves.",
+      store_failed: "Raised, but only until the OSSM restarts."}[m.reason] || "The OSSM did not raise it."};
+    renderLimitAsk();
+  }
+  return true;
+}
+// A try: letting go of the slider past its end or where it was at the end
+// already, or a key that wants higher
+function watchLimit(k) {
+  const input = $(k), atEnd = () => +input.value >= +input.max;
+  let was = false, past = false;
+  input.addEventListener("pointerdown", () => { was = atEnd(); past = false; });
+  input.addEventListener("pointermove", e => { if (e.buttons && e.clientX > input.getBoundingClientRect().right) past = true; });
+  input.addEventListener("pointerup", () => { if (atEnd() && (was || past)) limitReached(k); });
+  input.addEventListener("keydown", e => {
+    if (!e.repeat && atEnd() && ["ArrowRight", "ArrowUp", "PageUp", "End"].includes(e.key)) limitReached(k);
+  });
+}
+
 // ---- Presets: six slots on the machine, see presets.rs ----
 // null: empty; undefined: not received (older firmware)
 S.presets = [];
-const presetsAllowed = () => S.control && S.connected && !ota.busy;
+const presetsAllowed = canControl;
 function presetSummary(p) {
   const pct = x => Math.round(x * 100) + "%";
   const name = (S.info.patterns.find(q => q.idx === p.pattern)?.name || "Pattern " + p.pattern) + (p.torque ? " · Torque" : "");
@@ -309,8 +728,8 @@ function renderPresets() {
     return row;
   });
   $("presetList").replaceChildren(...rows);
-  if (!allowed) $("presetMessage").textContent = "Unlock controls to load or save presets.";
-  else if ($("presetMessage").textContent.startsWith("Unlock")) $("presetMessage").textContent = "";
+  if (!allowed) $("presetMessage").textContent = lockedText("load or save presets");
+  else if (isLockedText($("presetMessage").textContent)) $("presetMessage").textContent = "";
 }
 function savePreset(slot) {
   if (!presetsAllowed()) return;
@@ -328,13 +747,13 @@ function loadPreset(p) {
     send({type: "torque", on: p.torque});
     S.tracking.on = p.torque;
   }
-  if (S.device.engine === "playing") send({type: "play", pattern: p.pattern});
+  if (patternRuns()) send({type: "play", pattern: p.pattern});
   send({type: "set", speed: p.speed, depth: p.depth, stroke: p.stroke, sensation: p.sensation});
   if (p.tracking && S.tracking?.give != null) send({type: "tracking", ...p.tracking});
   S.lastSet = Date.now();
   Object.assign(S.device, {depth: Math.round(p.depth * 100), stroke: Math.round(p.stroke * 100),
     speed: Math.round(p.speed * 100), sensation: Math.round(p.sensation * 100)});
-  $("presetMessage").textContent = S.device.engine === "playing" ? "Loaded." : "Loaded. Press Start to run it.";
+  $("presetMessage").textContent = patternRuns() ? "Loaded." : "Loaded. Press Start to run it.";
   renderControls(); recompute();
 }
 let presetAction = "Saved.";
@@ -345,6 +764,14 @@ function presetReply(m) {
 
 // The phase of the Torque pattern, for the chip above the graph
 const PHASE_COLORS = {give: "#f5b34238", hold: "#5ab4ff38", retry: "#8b5cf640"};
+// Resistance (firmware 2.5): 0% moves freely, at 100% Torque reacts. The
+// highest of the last half second, so a short peak can be read.
+function noteResistance(m) {
+  if (m.resistance == null) { S.resist = null; return; }
+  const now = performance.now();
+  if (!S.resist || m.resistance >= S.resist.v || now - S.resist.at > 500) S.resist = {v: m.resistance, at: now};
+}
+const resistNow = now => S.resist && now - S.resist.at < 1500 ? S.resist.v : 0;
 function phaseText(now = performance.now()) {
   const t = S.tracking;
   if (!t?.phase) return null;
@@ -352,16 +779,16 @@ function phaseText(now = performance.now()) {
     case "give": return "Giving way " + t.give + " mm";
     case "hold": return "Holding " + Math.max(0, t.hold / 1000 - (now - (S.holdAt ?? now)) / 1000).toFixed(1) + " s";
     case "retry": return "Retry " + t.attempt + (t.attempts >= 6 ? "" : " of " + t.attempts);
-    default: return t.limit != null ? "Shorter stroke · " + Math.round(t.limit - S.info.minPosition) + " mm" : "Pushing";
+    default: return t.limit != null ? "Shorter stroke · " + Math.round(t.limit - S.info.minPosition) + " mm"
+      : S.resist ? "Resistance " + resistNow(now) + "%" : "Pushing";
   }
 }
 function renderChip(now) {
-  const d = S.device;
-  const show = S.mode === "live" && S.connected && torqueOn() && d?.engine === "playing" && !!S.tracking?.phase;
+  const show = S.mode === "live" && S.connected && torqueOn() && patternRuns() && !!S.tracking?.phase;
   const chip = $("chip");
   if (chip.hidden !== !show) chip.hidden = !show;
   if (!show) return false;
-  const text = phaseText(now), cls = "chip " + (S.tracking.phase === "push" ? "" : S.tracking.phase);
+  const text = phaseText(now), cls = "chip " + (S.tracking.phase !== "push" ? S.tracking.phase : resistNow(now) >= 50 ? "give" : "");
   if (chip.textContent !== text) chip.textContent = text;
   if (chip.className !== cls.trim()) chip.className = cls.trim();
   return true;
@@ -394,7 +821,9 @@ async function loadSim() {
 // With Torque on, Force (the Torque output) limits the speed of every pattern
 function speedLimit() {
   if (!torqueOn()) return 100;
-  return Math.floor(100*Math.sqrt((S.tracking.output ?? 100)/100)+1e-5);
+  // Force 1-100% is 12-50% motor output (tracking::force_to_output)
+  const output = 120 + Math.floor((((S.tracking.output ?? 100) - 1) * 380 + 49) / 99);
+  return Math.floor(100*Math.sqrt(output/1000)+1e-5);
 }
 // What the sensation slider (x = -100..100) does in each pattern, from
 // pattern-engine/src/patterns. scaled() mirrors PatternCtx::scale_sensation.
@@ -454,45 +883,52 @@ function updateStats() {
 
 // ---- Controls ----
 const SLIDERS = ["depth", "stroke", "speed", "sensation"];
+// A failed calibration is over once it is tried again, the other faults need a restart
+const canStart = v => !S.stopPending && v.state !== UNKNOWN && (v.state !== FAULTY || v.fault === "homing_failed");
+const patternRuns = () => view().state === "active" && S.device?.engine === "playing";
+// null: nothing to do now, also while the state is unknown
 function playPauseAction() {
-  switch (S.device?.engine) {
-    case "idle":
-    case "ready":
-      return {type: "play", label: "Start"};
-    case "playing":
-    case "manual":
-    case "homing":
-      return {type: "pause", label: "Pause"};
-    case "paused":
-      return S.selected != null && S.selected !== S.device.pattern
-        ? {type: "play", label: "Start"} : {type: "resume", label: "Resume"};
-    default:
-      return null;
-  }
+  const v = view();
+  if (!S.device || !canStart(v)) return null;
+  if (v.state === "active" || v.state === "homing") return {type: "pause", label: "Pause"};
+  if (v.state === "paused" && (S.selected == null || S.selected === S.device.pattern)) return {type: "resume", label: "Resume"};
+  return {type: "play", label: "Start"};
 }
 
 function renderPlayPause() {
   renderResistance();
   const live=S.mode==="live", action=playPauseAction();
   const unlocked=S.control && S.connected && !ota.busy;
-  // Without control: whenever the machine runs
-  const running=S.connected && !["idle","ready"].includes(S.device?.engine ?? "idle");
-  const showStop=unlocked ? live || running : running && !ota.busy;
+  // Without control, or in Preview: unless the machine is known to stand still
+  S.shownAction=action?.type;
+  const v=view(), running=S.connected && v.state!=="ready";
+  const showStop=unlocked && live || running || (S.connected && S.stopPending);
   $("fixedPin").hidden = !unlocked || !!S.info.codeChange;
   $("changePin").hidden = !unlocked || !S.info.codeChange;
   $("access").hidden = !!S.key;
   $("forget").hidden = !S.key;
   $("forget").disabled = ota.busy || (S.control && S.status?.motor !== "disabled");
   $("ctrlBtn").hidden=!live || unlocked;
-  $("ctrlBtn").disabled=ota.busy || !!S.authPending || (S.connected && !S.info.control);
-  $("ctrlBtn").textContent=ota.busy?"Update in progress…":!S.key?"Pair OSSM":!S.connected?"Connect":S.info.control?"Unlock controls":"View only";
+  $("ctrlBtn").disabled=ota.busy || !!S.authPending || !!S.authTimer || (S.connected && !S.info.control);
+  $("ctrlBtn").textContent=ota.busy?"Update in progress…":!S.key?"Pair OSSM":!S.connected?"Connect":!S.info.control?"View only":S.heldCode && otherOperator()?"Take over":"Unlock controls";
   $("toggle").hidden=live && !unlocked;
-  $("toggle").disabled=live && (!action || !!S.status?.fault || !S.status);
-  const title=live ? action?.label || "Start" : S.playing ? "Pause" : "Start";
-  label("toggle",title==="Pause"?"pause":"play",title);
+  $("toggle").disabled=live && !action;
+  const title=live ? action?.label || (S.stopPending || v.state===UNKNOWN?"Waiting…":"Start") : S.playing ? "Pause" : "Start";
+  label("toggle",title==="Pause"?"pause":"play",live ? title : S.playing ? "Pause preview" : "Play preview");
+  const hint = S.stopPending ? "Motor off unconfirmed · Check the machine" : !live ? (v.moving ? "OSSM still moving · " + (otherOperator() || "Live") : v.state===UNKNOWN ? "Local preview · OSSM status unknown" : "Local preview only")
+    : ota.busy ? "Updating firmware" : !S.key ? "Scan the M5 QR code · Menu → Viewer"
+    : !S.connected ? "Check the network and reconnect" : !S.info.control ? "View only · Controls unavailable"
+    : S.authPending || S.authTimer ? "Checking access…" : !S.control ? "View only · " + (otherOperator() ? otherOperator()+" controls the OSSM" : "Unlock with your PIN")
+    : v.state===UNKNOWN ? "Movement unknown · Waiting for status"
+    : v.fault==="homing_failed" ? "Check the machine before retrying calibration"
+    : action?.type==="play" && S.status?.homing!=="homed" ? "Start may move the machine to calibrate first"
+    : action?.type==="pause" ? "Pause holds position · Motor off releases it" : "";
+  $("actionHint").hidden=!hint;
+  $("actionHint").textContent=hint;
+  $("modeNote").textContent=hint || (live ? "Drag the head to move it manually." : "Preview runs locally.");
   $("stop").hidden=!showStop;
-  $("sheetStop").hidden=!(unlocked || running) || S.status?.motor==="disabled";
-  label("stop","stop",live?"Stop":"Stop OSSM");
+  $("sheetStop").hidden=!(S.connected && S.stopPending) && !running && (!unlocked || S.status?.motor==="disabled");
+  label("stop","stop","Motor off");
 }
 function renderControls(){
   const s=settings(),live=S.mode==="live";
@@ -506,7 +942,10 @@ function renderControls(){
   const meta=S.info.patterns.find(p=>p.idx===pattern);
   $("patternName").textContent=meta?.name || "Choose pattern";
   $("patternDesc").textContent=meta?.description || "";
-  const locked=live && (!S.control || !S.device || ota.busy);
+  // Nothing received: no values either, instead of those of Preview
+  const empty=live && !S.device;
+  if(empty) $("patternName").textContent="–";
+  const locked=live && (!S.device || !canControl());
   sel.disabled=locked;
   const limit=Math.min(cap("speed"),live && s.engine==="manual" && S.selected==null ? 100 : speedLimit(s,pattern));
   $("speed").max=limit;
@@ -517,7 +956,7 @@ function renderControls(){
     $("sensationName").textContent=feel.name;
     $("sensation").setAttribute("aria-label",feel.name);
   }
-  $("sensation").closest(".fader").classList.toggle("inert",!!feel.inert);
+  $("sensation").closest(".fader").classList.toggle("inert",!!feel.inert || empty);
   for(const k of SLIDERS){
     const input=$(k);
     input.value=s[k];input.disabled=locked || (k==="speed" && !limit);fillRange(input);
@@ -525,25 +964,24 @@ function renderControls(){
     if(k==="speed" && limit<100) value=input.value+"% · max. "+limit+"%";
     if((k==="depth" || k==="stroke") && cap(k)<100) value=input.value+"% · max. "+cap(k)+"%";
     if(k==="sensation" && feel.value) value=feel.value(s[k]);
-    if(S.units==="abs" && (k==="depth" || k==="stroke")){
+    if(S.units==="abs" && span()>0 && (k==="depth" || k==="stroke")){
       const percent=k==="depth"?s.depth:Math.min(s.depth,s.stroke);
-      value=Math.round(percent*span()/100)+" mm"+(cap(k)<100?" · max. "+Math.round(cap(k)*span()/100)+" mm":"");
+      value=Math.round(percent*span()/100)+" mm · "+percent+"%"+(cap(k)<100?" · max. "+Math.round(cap(k)*span()/100)+" mm":"");
     }
-    $(k+"Val").value=value;
+    $(k+"Val").value=empty?"–":value;
   }
   $("duration").value=S.duration; $("durationV").value=S.duration+" s";fillRange($("duration"));
-  $("modeNote").textContent=live
-    ? S.control?"Drag the head to move it by hand. If the connection drops, the machine pauses.":"Unlock controls with your PIN."
-    : "Preview runs locally. A pattern running on the machine keeps going.";
   $("liveCard").hidden=!live;
   $("reset").disabled=live;
   $("period").textContent=live?"Last 10 s":S.duration+" s";
-  $("assembly").classList.toggle("manual",live && S.control && !ota.busy);
+  $("assembly").classList.toggle("manual",live && canControl());
   for(const m of ["live","preview"]) $(m).setAttribute("aria-pressed",m===S.mode);
   for(const b of $("unitSeg").children) b.setAttribute("aria-pressed",b.dataset.v===S.units);
-  label("firmware","firmware","Firmware"+(S.connected && /^\d+\.\d+\.\d+$/.test(S.info.firmware?.version)?" v"+S.info.firmware.version:"")+ico("arr"));
+  label("firmware","firmware","Firmware"+(S.connected && /^\d+\.\d+\.\d+(-[\w.]+)?$/.test(S.info.firmware?.version)?" v"+S.info.firmware.version:"")+ico("arr"));
   renderPlayPause();
-  renderSafety();
+  if (limitAsk && (!live || locked)) limitAsk = null;
+  if (limitAsk?.ask || !limitAsk) renderLimitAsk();
+  renderSafety(); renderName(); renderTuning();
   renderPresets();
   ota.render();
 }
@@ -561,11 +999,11 @@ $("unitSeg").onclick = e => {
 };
 $("pattern").onchange = e => {
   const idx = +e.target.value;
-  if (S.mode === "live" && (!S.control || !S.device || ota.busy)) return;
+  if (S.mode === "live" && (!S.device || !canControl())) return;
   if (S.mode === "live") {
     // Switches the running pattern; otherwise Play starts it
     S.selected = idx;
-    if (S.device.engine === "playing") send({type: "play", pattern: idx});
+    if (patternRuns()) send({type: "play", pattern: idx});
   } else {
     S.preview.pattern = idx;
   }
@@ -573,12 +1011,13 @@ $("pattern").onchange = e => {
 };
 for (const k of SLIDERS) $(k).oninput = e => {
   const value = +e.target.value;
-  if (S.mode === "live" && (!S.control || !S.device || ota.busy)) return;
+  if (S.mode === "live" && (!S.device || !canControl())) return;
   const s = settings(), live = S.mode === "live";
   s[k] = value;
   if (live) sendSetting(k, value);
   renderControls(); recompute();
 };
+for (const k of ["speed", "depth", "stroke"]) watchLimit(k);
 // ---- Control ----
 function send(message) {
   if (S.ws && S.ws.readyState === 1 && S.session) S.ws.send(S.session.encrypt(JSON.stringify(message)));
@@ -589,7 +1028,7 @@ function sendSetting(k, value) {
   S.lastSet = Date.now();
   // At most 10 updates per second
   if (!S.setTimer) S.setTimer = setTimeout(() => {
-    if(S.control && !ota.busy) send({type: "set", ...pendingSet});
+    if(canControl()) send({type: "set", ...pendingSet});
     for (const key in pendingSet) delete pendingSet[key];
     S.setTimer = null;
   }, 100);
@@ -608,25 +1047,39 @@ function ping() {
   S.lastPing = performance.now();
   send({type: "ping"});
 }
+// Nothing set before the connection or control was lost is sent after it
+function dropPending() {
+  cancelDrag();
+  clearTimeout(S.setTimer);
+  S.setTimer = null;
+  for (const key of Object.keys(pendingSet)) delete pendingSet[key];
+  for (const edit of [trackingEdit, tuneEdit]) {
+    clearTimeout(edit.timer);
+    Object.assign(edit, {values: {}, pending: {}, timer: null, at: 0});
+  }
+  S.lastSet = 0;
+  safetyDraft = wizTest = null;
+}
 function setControl(on) {
   S.control = on;
-  if (!on) {
-    cancelDrag();
-    clearTimeout(S.setTimer);
-    S.setTimer = null;
-    for (const key of Object.keys(pendingSet)) delete pendingSet[key];
-  }
+  if (!on) dropPending();
   S.selected = null;
   S.lastPing = 0;
   if (on) ping();
   renderControls();
+  // Not on top of the unlock dialog, which closes first
+  if (on) setTimeout(offerGuide, 500);
 }
-function authenticate() {
+// Who else operates, or "" when nobody does
+const otherOperator = () => { const v = view(); return v.you || v.operator === "free" ? "" : OPERATORS[v.operator]; };
+// take: also from who operates now, which pauses the machine first. Only because the user said so.
+function authenticate(take = false) {
   if (!S.connected || !S.code || !S.info.control || S.authPending || S.control) return;
   S.authPending = true;
   $("accessSubmit").disabled = true;
   renderPlayPause();
-  send({type:"auth",code:S.code});
+  S.taking = take;
+  send({type:"auth",code:S.code,client:"viewer",take});
 }
 
 $("ctrlBtn").onclick=()=>{
@@ -635,21 +1088,30 @@ $("ctrlBtn").onclick=()=>{
     if (!S.ws || S.ws.readyState === WebSocket.CLOSED) connect();
     return;
   }
-  if (!S.control && S.info.control && !ota.busy) showAccess("unlock");
+  if (S.control || !S.info.control || ota.busy) return;
+  if (!S.heldCode) return showAccess("unlock");
+  if (otherOperator()) return showAccess("take");
+  // Nobody else any more
+  S.code = S.heldCode; S.authRetries = 0; authenticate();
 };
 $("toggle").onclick=()=>{
   if(S.mode==="preview"){S.playing=!S.playing;renderPlayPause();return;}
-  if(ota.busy || !S.status || S.status.fault)return;
+  if(ota.busy)return;
   const action = playPauseAction();
   if (S.mode !== "live" || !S.control || !action) return;
+  // The machine changed under the finger: only a pause is right then too
+  if (action.type !== S.shownAction && action.type !== "pause") return renderPlayPause();
   if (action.type === "play") send({type: "play", pattern: S.selected ?? settings().pattern});
   else send({type: action.type});
 };
 
-// Anyone connected can stop the machine, also without control
+// Anyone connected can stop the machine, also without control or a known state
 $("stop").onclick=$("sheetStop").onclick=()=>{
-  cancelDrag();
-  if(S.connected) send({type:"stop"});
+  if (!S.connected) return;
+  S.stopPending = true;
+  send({type:"stop"});
+  dropPending();
+  renderControls();
 };
 // The M5 and setup helper put credentials in the URL fragment. Never mix a
 // new device's key with the PIN remembered for another device on this host.
@@ -684,32 +1146,35 @@ function forgetAccess() {
       localStorage.removeItem("ossm-key");
     }
   } catch {}
-  S.key = S.code = null;
+  S.key = S.code = S.heldCode = null;
   S.keyText = "";
   S.remember = S.codeRemembered = S.setup = false;
 }
 const accessOpen = () => $("sheet").open && !$("accessPanel").hidden;
 function showAccess(mode, message = "") {
-  const pair = mode === "pair", change = mode === "change";
+  const pair = mode === "pair", change = mode === "change", take = mode === "take";
   S.accessMode = mode;
   $("accessPanel").reset();
-  $("helper").hidden = change;
+  $("helper").hidden = change || take;
+  $("pinLabel").parentNode.hidden = $("rememberRow").hidden = take;
   $("pairFields").hidden = !pair;
   $("accessKey").required = pair;
-  $("pin").required = !pair;
+  $("pin").required = !pair && !take;
   $("repeatRow").hidden = !change;
   $("repeatPin").required = change;
   $("remember").checked = S.remember;
   $("pinLabel").textContent = change ? "New PIN · 6 digits" : pair ? "PIN · optional" : "PIN · 6 digits";
-  $("accessNote").textContent = pair ? "Pair once to use Live. This device remembers the key." :
+  $("keepWatching").hidden = !take;
+  $("keepWatching").disabled = S.authPending;
+  $("accessNote").textContent = take ? (otherOperator() || "Another app") + " is in control. If you take over, the OSSM pauses first. This browser then takes control. Press Start to resume." : pair ? "On the M5, open Menu → Viewer. Scan the QR code with your phone to pair." :
     change ? "Choose 6 digits for the controls. Use the new PIN on your other devices too." :
     "Enter the PIN of your OSSM. You can also find it with the pairing helper or on the M5.";
-  $("accessSubmit").textContent = pair ? "Pair" : change ? "Save PIN" : "Unlock";
+  $("accessSubmit").textContent = take ? "Take over" : pair ? "Pair" : change ? "Save PIN" : "Unlock";
   $("accessSubmit").disabled = !!S.pendingPin || S.authPending;
   $("accessMessage").textContent = message;
   openPanel("access");
-  $("heading").textContent = pair ? "Pair OSSM" : change ? "Choose your own PIN" : "Unlock controls";
-  if (!pair) $("pin").focus();
+  $("heading").textContent = take ? "Take over" : pair ? "Pair OSSM" : change ? "Choose your own PIN" : "Unlock controls";
+  if (!pair && !take) $("pin").focus();
 }
 $("sheet").addEventListener("close", () => $("accessPanel").reset());
 $("access").onclick = () => showAccess("pair");
@@ -719,6 +1184,7 @@ $("forget").onclick = () => {
   forgetAccess();
   location.reload();
 };
+$("keepWatching").onclick = () => $("sheet").close();
 $("accessPanel").onsubmit = event => {
   event.preventDefault();
   const pin = $("pin").value;
@@ -729,6 +1195,7 @@ $("accessPanel").onsubmit = event => {
     const keyText = link.get("key") || value;
     const key = decodeKey(keyText);
     if (!key) return error("Check the pairing link or access key.");
+    S.heldCode = null;
     S.key = key;
     S.keyText = keyText;
     S.code = pin || (validPin(link.get("code")) ? link.get("code") : null);
@@ -737,6 +1204,14 @@ $("accessPanel").onsubmit = event => {
     S.codeRemembered = false;
     $("sheet").close();
     connect();
+  } else if (S.accessMode === "take") {
+    if (!S.connected) return error("Wait until the OSSM is connected again.");
+    if (S.control || S.authPending) return;
+    S.code = S.heldCode;
+    S.authRetries = 0;
+    $("keepWatching").disabled = true;
+    $("accessMessage").textContent = "Pausing the OSSM…";
+    authenticate(true);
   } else if (S.accessMode === "unlock") {
     if (!S.connected) return error("Wait until the OSSM is connected again.");
     if (S.control || S.authPending) return;
@@ -787,6 +1262,20 @@ for (const cb of document.querySelectorAll("[data-s]")) cb.onchange = () => { S.
 // ---- WebSocket ----
 function setConn(text, on) { $("conn").textContent = text; $("conn").className = on ? "status on" : "status off"; }
 let reconnect;
+// The connection is gone: so is everything the machine said over it
+function dropLink() {
+  clearTimeout(S.authTimer); S.authTimer = null;
+  S.authPending = false;
+  $("accessSubmit").disabled = false;
+  if (S.pendingPin) pinReply({ok:false,reason:"disconnected"});
+  S.connected = false; S.offset = null; S.live = []; S.late = []; S.session = null; S.status = null;
+  S.link = noLink(); S.notice = null;
+  S.tracking=null; S.tuning=null; S.device=null; S.lastMotion=null; S.resist=null; ota.disconnect();
+  setControl(false);
+  // These panels show what the machine does and is set to: not from before
+  if (["tuningPanel", "resistancePanel"].some(id => !$(id).hidden)) $("sheet").close();
+  renderStatus();
+}
 function connect() {
   clearTimeout(reconnect);
   if (!S.key) {
@@ -794,31 +1283,29 @@ function connect() {
     showAccess("pair");
     return;
   }
-  setConn("Connecting…", false);
+  const old = S.ws;
   const ws = new WebSocket(`ws://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
-  S.ws = ws; S.session = null;
-  ws.onopen = () => setConn("Connecting…", false);
+  S.ws = ws;
+  if (old) { old.close(); dropLink(); }
+  // In the words of docs/device-link.md: reconnecting once it was connected, offline when it never was
+  setConn(S.wasConnected ? "Reconnecting…" : "Connecting…", false);
   ws.onclose = ev => {
-    clearTimeout(S.authTimer);
-    S.authPending = false;
-    $("accessSubmit").disabled = false;
-    if (S.pendingPin) pinReply({ok:false,reason:"disconnected"});
-    S.connected = false; S.offset = null; S.live = []; S.late = []; S.session = null; S.status = null;
-    S.tracking=null; S.device=null; S.lastMotion=null; ota.disconnect();
-    setControl(false);
-    renderStatus();
+    if (S.ws !== ws) return;
+    dropLink();
     if (ev.code === 4001) {
       forgetAccess();
+      S.wasConnected = false;
       renderPlayPause();
       setConn("Not paired", false);
       showAccess("pair", "This access key does not match the OSSM.");
       return;
     }
-    setConn("Offline", false);
+    setConn(S.wasConnected ? "Reconnecting…" : "Offline", false);
     reconnect=setTimeout(connect, 1000);
   };
   ws.onmessage = ev => {
+    if (S.ws !== ws) return;
     if (typeof ev.data === "string") {
       // Only the handshake is plain text: the machine sends a salt, the page proves it knows the key
       const m = JSON.parse(ev.data);
@@ -832,25 +1319,60 @@ function connect() {
     handle(JSON.parse(text));
   };
 }
+// Redraws when the state or the operator changed, also when nothing arrives any more
+let shownView = "";
+function checkView() {
+  const v = view(), key = JSON.stringify([S.connected, v]);
+  if (key === shownView) return;
+  shownView = key;
+  // Reaching for the rod starts over once the state is known again
+  if (v.state === UNKNOWN) cancelDrag();
+  // The machine runs again: the note about why it stopped is old news
+  if (["homing", "active"].includes(v.state)) S.notice = null;
+  $("operator").hidden = !S.connected;
+  const [, long, name] = (v.state === UNKNOWN ? "Unknown" : v.you ? "You" : OPERATORS[v.operator]).match(/^(OSSM )?(.*)/);
+  // "OSSM " only shows where there is room
+  $("operatorName").firstChild.textContent = long || "";
+  $("operatorName").lastChild.textContent = name;
+  // While a slider moves, keep what was just set, like for a state message
+  if (v.state !== UNKNOWN && S.control && Date.now() - S.lastSet < 500) renderPlayPause(); else renderControls();
+  renderStatus();
+}
+function checkSilence() {
+  const silent = S.connected && Date.now() - S.heard > STALE_MS;
+  if (silent === !!S.silent) return;
+  S.silent = silent;
+  if (S.connected) setConn(silent ? "No response" : "Connected", !silent);
+}
 function handle(m) {
+    S.heard = Date.now();
+    if (m.type in S.link) { S.link[m.type] = m; S.link.at[m.type] = Date.now(); }
     if (m.type === "hello") {
-      S.connected = true; setConn("Connected", true);
+      S.connected = S.wasConnected = true; setConn("Connected", true);
       try {
         if (localStorage.getItem("ossm-key") !== S.keyText) localStorage.removeItem("ossm-code");
         localStorage.setItem("ossm-key", S.keyText);
       } catch {}
-      S.info = m; $("stFw").textContent = `protocol ${m.protocol}`; renderControls(); recompute(true);
+      S.info = m; setName(m.device?.name, m.device && !/^OSSM [0-9A-F]{4}$/.test(m.device.name)); $("stFw").textContent = `protocol ${m.protocol}`; renderControls(); recompute(true);
       S.authRetries = 3; authenticate();
+    } else if (m.type === "machine") {
+      checkView();
     } else if (m.type === "preset") {
       if ("ok" in m) presetReply(m);
       else { S.presets[m.slot] = m.empty ? null : m; renderPresets(); }
+    } else if (m.type === "name") {
+      if ("ok" in m) { $("nameMessage").textContent = m.ok ? "Saved." : "The OSSM does not take this name."; renderName(); }
+      else setName(m.name, m.own);
     } else if (m.type === "limits") {
-      if ("ok" in m) limitsReply(m);
+      if ("ok" in m) limitRaised(m) || limitsReply(m);
       else {
         const pct = x => Math.round(x * 100);
         S.limits = {speed: pct(m.speed), depth: pct(m.depth), stroke: pct(m.stroke), acceleration: pct(m.acceleration)};
         renderControls(); recompute();
       }
+    } else if (m.type === "tuning") {
+      if ("ok" in m) tuningReply(m);
+      else { S.tuning = tuningState(m); renderTuning(); offerGuide(); }
     } else if (m.type === "tracking") {
       $("trackingMessage").textContent=m.ok?"":"Not applied. Unlock controls and try again.";
     } else if (m.type === "update") {
@@ -861,40 +1383,58 @@ function handle(m) {
       S.authPending = false;
       $("accessSubmit").disabled = false;
       if (m.ok) {
+        S.heldCode = null;
         setControl(true);
         rememberPin();
         if (S.setup && S.info.codeChange) showAccess("change");
         else if (accessOpen()) $("sheet").close();
         S.setup = false;
-      } else if (m.reason === "busy" && S.authRetries > 0) {
+      } else if (m.reason === "busy" && S.authRetries > 0 && !otherOperator()) {
         // After a reconnect the old connection holds control until the machine notices it is gone (2 s)
         S.authRetries--;
-        S.authTimer = setTimeout(authenticate, 1500);
+        S.authTimer = setTimeout(() => { S.authTimer = null; authenticate(S.taking); }, 1500);
+        renderPlayPause();
       } else {
-        const quiet = S.codeRemembered && m.reason !== "code";
+        const quiet = S.codeRemembered && !S.taking && m.reason !== "code";
+        // The PIN is right, someone else is in control: taking over needs no PIN again
+        const held = m.reason === "busy" || m.reason === "moving";
+        S.heldCode = held ? S.code : null;
         if (m.reason === "code") { S.remember = false; rememberPin(); }
         S.code = null; S.codeRemembered = false; setControl(false);
         // A remembered code that meets another controlling page just leaves this one watching
-        if (!quiet) showAccess("unlock", {code: "Wrong PIN.", busy: "Another app has control.", disabled: "Controls are disabled."}[m.reason] || "Control refused.");
+        if (!quiet) showAccess(held ? "take" : "unlock", held && !S.taking ? "" : {moving: "The OSSM did not stand still in time. Try again.", code: "Wrong PIN.", busy: "Another app has control.", disabled: "Controls are disabled."}[m.reason] || "Control refused.");
       }
     } else if (m.type === "control" && m.state === "lost") {
       // The machine stopped: take control back so the buttons stay, but do not restart it
       pinReply({ok:false});
       setControl(false);
-      S.notice = "Connection interrupted";
+      S.notice = "connection was lost";
       renderControls();
       S.authRetries = 3; authenticate();
+    } else if (m.type === "control" && m.state === "taken") {
+      // Not back by itself: the other one said so
+      pinReply({ok:false});
+      S.heldCode = S.code; S.code = null;
+      setControl(false);
+      S.notice = "taken over by the " + (OPERATORS[m.by] || OPERATORS.app).replace(/^An/, "an").replace(/^the /i, "");
+      renderControls();
     } else if (m.type === "error") {
       pinReply({ok:false});
       console.warn("OSSM:", m.message);
     } else if (m.type === "status") {
-      S.status = m; ota.status(); renderPlayPause();
+      S.status = m;
+      // A stale ready/paused view cannot acknowledge a motor-off request.
+      if (S.stopPending && m.motor === "disabled") {
+        S.stopPending = false;
+        renderControls();
+      }
+      ota.status(); renderPlayPause();
       // Homing measured the rail: its usable range replaces the one from hello
       if (m.maxPosition > m.minPosition && (m.minPosition !== S.info.minPosition || m.maxPosition !== S.info.maxPosition)) {
         S.info.minPosition = m.minPosition; S.info.maxPosition = m.maxPosition;
         renderControls(); recompute(true);
       }
-      renderStatus();
+      renderStatus(); checkView();
     } else if (m.type === "motion") {
       ping();
       const now = performance.now(), dev = m.t / 1000;
@@ -906,6 +1446,8 @@ function handle(m) {
       S.count++;
       if (m.recovering && S.dragging) cancelDrag();
       S.lastMotion = m;
+      countLag(m);
+      noteResistance(m);
     } else if (m.type === "state") {
       if (m.tracking?.phase === "hold" && S.tracking?.phase !== "hold") S.holdAt = performance.now();
       S.tracking=trackingState(m.tracking);
@@ -916,25 +1458,25 @@ function handle(m) {
         depth: pct(m.depth), stroke: pct(m.stroke), speed: pct(m.speed), sensation: pct(m.sensation),
         engine: m.engine,
       };
+      checkView();
       if ((m.engine === "playing" || m.engine === "paused") && m.pattern === S.selected) S.selected = null;
       if (m.engine !== "manual" && m.engine !== "homing" && !S.dragging) S.target = null;
-      // The machine runs again: the note about why it stopped is old news
-      if (S.notice && ["homing", "playing", "manual"].includes(m.engine)) { S.notice = null; renderControls(); }
       // While controlling, keep what was just set until the machine confirms it
       if (S.control && Date.now() - S.lastSet < 500) {
         renderPlayPause();
         return;
       }
       if (S.mode === "live") { renderControls(); recompute(); } else renderPlayPause();
+      offerGuide();
     }
 }
 const MOTOR = {disabled: "Off", enabled: "On", ready: "Ready", moving: "Moving", stopping: "Stopping", paused: "Paused"};
 const HOMING = {not_homed: "Not calibrated", homing: "Calibrating…", homed: "Calibrated", failed: "Calibration failed"};
-const FAULT = {tracking:"Tracking fault · check the motor and restart", motor_unresponsive: "Motor not responding", motor_power_cycle: "Restart the motor", board_setup: "Board fault"};
+const FAULT = {homing_failed: "Calibration failed", tracking:"Tracking fault · check the motor and restart", motor_unresponsive: "Motor not responding", motor_power_cycle: "Restart the motor", board_setup: "Board fault"};
 function renderStatus() {
-  const m = S.status, set = (id, text, cls = "") => { $(id).textContent = text; $(id).className = cls; };
+  const m = known() ? S.status : null, set = (id, text, cls = "") => { $(id).textContent = text; $(id).className = cls; };
   if (!m) {
-    for (const id of ["stMotor", "stHoming", "stFault", "stTorque", "stPos", "stMeasured", "stError", "stAmps", "stRecovery", "stUptime", "stReset", "stHeap", "stClients"]) set(id, "–");
+    for (const id of ["stMotor", "stHoming", "stFault", "stTorque", "stPos", "stMeasured", "stError", "stResist", "stAmps", "stRecovery", "stUptime", "stReset", "stHeap", "stClients"]) set(id, "–");
     set("stSecure", S.session ? "securing…" : "–");
     return;
   }
@@ -947,6 +1489,7 @@ function renderStatus() {
   const lm = S.lastMotion;
   set("stMeasured", lm?.measured != null ? ((lm.measured-S.info.minPosition).toFixed(1)+" mm") : "–");
   set("stError", lm?.errorMm != null ? (lm.errorMm.toFixed(1)+" mm") : "–");
+  set("stResist", lm?.resistance != null ? lm.resistance+"%" : "–");
   set("stAmps", lm?.currentA != null ? (lm.currentA.toFixed(2)+" A") : "–");
   const phase = S.tracking?.phase && (S.tracking.phase !== "push" || S.tracking.limit != null) ? phaseText() : null;
   set("stRecovery", m.fault==="tracking" ? "Blocked" : phase || (lm?.recovering ? "Active" : "Inactive"));
@@ -1070,7 +1613,7 @@ function drawMachine(position) {
   S.tip = railX(clamp((position - S.info.minPosition) / span()));
   $("rod").setAttribute("transform", `translate(${S.tip + 6} 0)`);
 }
-const canDrag = () => S.mode === "live" && !S.lastMotion?.recovering && S.control && S.device && S.status && !S.status.fault && !ota.busy;
+const canDrag = () => S.mode === "live" && !S.lastMotion?.recovering && S.device && canControl() && view().state !== FAULTY;
 function point(ev) {
   return new DOMPoint(ev.clientX,ev.clientY).matrixTransform(machine.getScreenCTM().inverse());
 }
@@ -1162,6 +1705,18 @@ function adaptDelay(now, dt) {
   const diff = S.delayTarget - S.delay, step = Math.min(dt, 100);
   S.delay += diff > 0 ? Math.min(diff, step * 0.25) : Math.max(diff, -step * 0.03);
 }
+// The machine state in words, never the last one when it is too old
+function stateText(v) {
+  const engine=S.device?.engine;
+  switch(v.state) {
+    case "fault": return FAULT[v.fault] || "Motor fault";
+    case "homing": return "Calibrating…";
+    case "active": return engine==="manual"?"Manual":engine!=="playing" && S.lastMotion?.phase==="stopping"?"Stopping…":"Moving";
+    case "paused": return S.notice?"Paused · "+S.notice:"Paused";
+    case "ready": return engine==="ready"?"Ready":"Stopped";
+    default: return "Status unknown";
+  }
+}
 function frame() {
   requestAnimationFrame(frame);
   const now=performance.now(), dt=now-S.lastFrame;
@@ -1175,8 +1730,8 @@ function frame() {
   const e=S.expected, live=S.mode==="live";
   let pos=S.info.minPosition, cursor;
   const expected=i=>({t:e.t[i],p:e.p[i],v:e.v[i],a:e.a[i]});
-  const engine=S.device?.engine;
-  const states={playing:"Moving",paused:"Paused",ready:"Ready",homing:"Calibrating…",idle:"Stopped",manual:"Manual"};
+  checkView(); checkSilence();
+  const v=view();
   let state;
   if(live) {
     const L=S.live;
@@ -1188,7 +1743,7 @@ function frame() {
     if(n) pos=interp(end,i=>L[i].t,i=>L[i].p,L.length);
     overview(n,i=>L[i],start,end);
     if(expanded)drawChart($("liveChart"),n,i=>L[i],start,end,end/1000);
-    state=!S.connected?"Offline":S.notice || states[engine] || "Waiting…";
+    state=stateText(v);
   } else {
     state=S.playing?"Preview running":"Preview paused";
     if(e?.n){
@@ -1198,12 +1753,13 @@ function frame() {
       pos=interp(cursor,i=>e.t[i],i=>e.p[i],e.n);
       overview(e.n,expected,0,total,{t:cursor,p:pos});
     } else state=simFailed?"Tap Preview to reload":"Loading preview…";
-    if(engine==="playing" || engine==="manual" || engine==="homing") state="OSSM active";
+    if(v.state==="active" || v.state==="homing") state="OSSM active";
+    else if(S.connected && (v.state===UNKNOWN || v.state===FAULTY)) state=stateText(v);
   }
-  if(!renderChip(now) && live && S.lastMotion?.recovering) state="Torque · Limited tracking";
-  if(S.status?.fault) state=FAULT[S.status.fault] || "Motor fault";
+  if(!renderChip(now) && live && v.state==="active" && S.lastMotion?.recovering) state="Torque · Limited tracking";
   if($("state").textContent!==state) $("state").textContent=state;
-  $("dot").style.background=S.status?.fault?"var(--red)":(live?S.connected:S.playing)?"var(--green)":"var(--quiet)";
+  $("dot").style.background=v.fault?"var(--red)":(live?v.state!==UNKNOWN:S.playing)?"var(--green)":"var(--quiet)";
+  $("visual").classList.toggle("unknown",live && v.state===UNKNOWN);
   drawMachine(pos);
   if(expanded && e?.n) drawChart($("expChart"),e.n,expected,0,e.t[e.n-1],0,cursor);
 }

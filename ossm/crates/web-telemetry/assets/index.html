@@ -28,6 +28,14 @@ background:var(--surface);color:var(--ink);box-shadow:0 0 0 1px #8c82ae40,0 6px 
 .brand{font-size:21px;letter-spacing:-.9px;font-weight:820;gap:8px;margin-right:auto}
 .brand svg{width:32px;height:28px;color:var(--purple)}
 .status{font-size:12px;font-weight:600;gap:7px;line-height:1;color:var(--quiet);margin-right:8px}
+.linkstate{display:flex;flex-direction:column;align-items:flex-end;gap:5px;min-width:0;margin:0 8px 0 auto}
+.linkstate .status{margin:0}
+.operator{display:flex;align-items:center;gap:4px;max-width:100%;font-size:11.5px;line-height:1.1;color:var(--quiet)}
+.operator svg{width:10px;height:10px;flex-shrink:0}
+.operator b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.top{min-width:0}.brand{white-space:nowrap;min-width:0;flex-shrink:9}.brand svg{flex-shrink:0}#deviceName{overflow:hidden;text-overflow:ellipsis}
+.visual.unknown #assembly,.visual.unknown #plot{opacity:.35}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px color-mix(in srgb,var(--green) 11%,transparent)}
 .square{width:44px;height:44px;padding:0;flex-shrink:0}
 .top .square:last-child,.titlebar .square:last-child{margin-right:-8px}
@@ -68,7 +76,8 @@ input[type=range]::-moz-range-track{background:var(--bar);height:7px;border-radi
 input[type=range]::-webkit-slider-thumb{appearance:none;width:24px;height:24px;border:3px solid #faf9ff;background:#9964f7;border-radius:50%;margin-top:-8.5px;box-shadow:0 2px 6px #16102444}
 input[type=range]::-moz-range-thumb{width:18px;height:18px;border:3px solid #faf9ff;background:#9964f7;border-radius:50%;box-shadow:0 2px 6px #16102444}
 input:active::-webkit-slider-thumb{box-shadow:0 0 0 7px #b58aff36}
-.actions{display:grid;grid-template-columns:1.2fr 1fr;gap:10px}
+.screen{scroll-padding-bottom:72px}
+.actions{position:sticky;bottom:4px;z-index:5;background:var(--panel);border-radius:15px;display:grid;grid-template-columns:1.2fr 1fr;gap:10px}
 .actions button,.primary,.danger{font-size:16px;font-weight:700;border-radius:15px}
 .primary{background:var(--purple);color:#21133d}
 .danger{color:#fff;background:#d3314e}
@@ -136,6 +145,8 @@ h3:first-child{margin-top:0}
 .preset .clear{grid-column:3;color:var(--quiet);padding:0 4px}
 .notice{background:var(--tint);padding:14px;border-radius:13px;margin:12px 0;font-size:14px;line-height:1.5}
 .notice b{color:var(--purple)}
+.limitask{position:fixed;z-index:6;top:calc(62px + env(safe-area-inset-top));left:0;right:0;margin:auto;width:min(430px,calc(100% - 20px));background:var(--elev);border:1px solid var(--purple);border-radius:17px;padding:13px 14px;box-shadow:0 12px 34px #0008;font-size:14px;line-height:1.45}
+.limitask b{font-size:16px}.limitask p{margin:4px 0 0}.limitask div{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:9px;margin-top:11px}.limitask .secondary{background:var(--line)}.limitask [hidden]{display:none}
 .inside .tabs button{padding:0 6px;font-size:13px}
 #bigGraph{height:170px;margin:18px 0;background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 34px),var(--panel);border-radius:12px;overflow:hidden}
 progress{width:100%;accent-color:var(--purple)}
@@ -186,12 +197,16 @@ progress{width:100%;accent-color:var(--purple)}
 .seg button[aria-pressed=true]{background:var(--purple);color:#1c103c}
 .light .seg button[aria-pressed=true]{color:white}
 .desc{color:var(--quiet);font-size:12.5px;line-height:1.35;min-height:34px}
-.res .fader,#resistancePanel .fader{padding:2px 0}
-.res .range,#resistancePanel .range{height:30px}
+.res .fader,#tuningPanel .fader,#resistancePanel .fader{padding:2px 0}
+.res .range,#tuningPanel .range,#resistancePanel .range{height:30px}
 .hint{color:var(--quiet);font-size:12px;font-weight:500}
 .adv{display:flex;justify-content:flex-end}
 .link{color:var(--purple);min-height:40px;padding:0 4px;margin-right:-4px}
-#resistancePanel h3{margin-top:16px}
+#tuningPanel h3,#resistancePanel h3{margin-top:16px}
+#wizLive{margin:8px 0 10px}#wizDrive h3{margin-top:0}.wizrow{display:flex;gap:8px}.wizrow>*{flex:1;min-width:0}
+#wizNav{position:sticky;bottom:-24px;padding:8px 0 24px;margin-bottom:-24px;background:var(--surface);z-index:2}#wizToggle{width:100%}.wizrow button{padding-inline:6px}
+#tuningPanel .wizstep{color:var(--purple);font-weight:700;margin-bottom:2px}#tuningPanel .wizimpact{color:var(--quiet);font-size:12.5px;margin:0 0 8px}
+#wizSummary .row{padding:7px 0}
 #resistancePanel .label{font-size:14px;font-weight:530;margin:8px 0 4px}
 .chip{padding:3px 9px;border-radius:99px;font-size:11.5px;font-weight:700;line-height:16px;background:var(--elev);color:var(--quiet);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex-shrink:1}
 .chip.give{background:#f5b342;color:#120e1c}.chip.hold{background:#5ab4ff;color:#120e1c}.chip.retry{background:#8b5cf6;color:#120e1c}
@@ -208,7 +223,12 @@ progress{width:100%;accent-color:var(--purple)}
 .has-res .foot{grid-area:1/2/2/3}
 }
 
+@container screen (width <= 400px){.brand{font-size:17px;letter-spacing:-.6px;gap:6px}.brand svg{width:26px}.operator .long{display:none}}
+@container screen (width < 355px){.brand svg{display:none}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+input[type=range]:disabled{filter:grayscale(1);opacity:.55;cursor:not-allowed}
+#actionHint{position:absolute;inset:auto 0 0;z-index:2;background:var(--panel);font-size:12px;text-align:center;margin:0;padding:3px;line-height:1.2;pointer-events:none}
+@media(max-width:600px){#helper,.desktopPair{display:none}}
 </style>
 </head>
 <body>
@@ -216,13 +236,14 @@ progress{width:100%;accent-color:var(--purple)}
 <section class="device" id="device" aria-label="OSSM">
 <div class="screen" id="screen">
 <header class="top">
-<div class="brand"><svg viewBox="0 0 36 28" aria-hidden="true"><path d="M3 16v-4m7 11V5m8 21V2m8 19V7m7 10v-6" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" transform="translate(2 0) skewX(-9)"/></svg>OSSM</div>
-<span class="status" id="conn" role="status">Connecting…</span>
+<div class="brand"><svg viewBox="0 0 36 28" aria-hidden="true"><path d="M3 16v-4m7 11V5m8 21V2m8 19V7m7 10v-6" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" transform="translate(2 0) skewX(-9)"/></svg><span id="deviceName">OSSM</span></div>
+<div class="linkstate"><span class="status" id="conn" role="status">Connecting…</span><span class="operator" id="operator" role="status" hidden><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 6a2.6 2.6 0 1 0 0-5.2A2.6 2.6 0 0 0 6 6Zm-5 5.4a5 4.4 0 0 1 10 0Z" fill="currentColor"/></svg><span class="sr">Operated by </span><b id="operatorName"><span class="long"></span><span></span></b></span></div>
 <button class="square" id="theme" aria-label="Toggle color theme"></button>
 <button class="square" id="options" aria-label="Settings"></button>
 </header>
 <nav class="tabs" aria-label="Mode"><button id="live" aria-pressed="true"></button><button id="preview" aria-pressed="false"></button></nav>
-<section class="visual" aria-label="Motion">
+<section class="visual" id="visual" aria-label="Motion">
+<p id="actionHint" role="status" hidden></p>
 <div class="titlebar"><i class="dot" id="dot"></i><span id="state">Waiting…</span><span class="chip" id="chip" role="status" hidden></span><span class="time" id="period">Last 10 s</span><button class="square" id="graphs" aria-label="Enlarge graph"></button></div>
 <svg viewBox="0 0 350 108" id="assembly" role="img" aria-label="Side view of the OSSM with the moving rod">
 <defs>
@@ -269,6 +290,7 @@ progress{width:100%;accent-color:var(--purple)}
 </section>
 <label class="pick" id="pick"><span>Pattern</span><strong id="patternName">Simple Stroke</strong><select id="pattern" aria-label="Pattern"></select></label>
 <div class="faders" id="faders"></div>
+<section class="limitask" id="limitAsk" role="alert" hidden><b id="limitTitle"></b><p id="limitText"></p><div id="limitKeys"><button class="secondary" id="limitKeep">Keep</button><button class="primary" id="limitRaise"></button></div></section>
 <section class="res" id="res" aria-label="Torque" hidden>
  <div class="torquebar"><span>Torque</span><div class="seg" id="torqueSeg" role="group" aria-label="Torque"><button data-v="off" aria-pressed="true">Off</button><button data-v="on" aria-pressed="false">On</button></div></div>
  <button class="reshead" id="resHead" aria-expanded="true" aria-controls="resBody">When it meets resistance<small id="resSummary"></small></button>
@@ -291,19 +313,24 @@ progress{width:100%;accent-color:var(--purple)}
  <div class="inside" id="optionsPanel" hidden>
   <h3>Depth and stroke</h3>
   <div class="tabs" id="unitSeg"><button data-v="rel">Percent</button><button data-v="abs">Millimeters</button></div>
-  <h3>Controls</h3>
+  <h3>Connection and access</h3>
   <p id="modeNote"></p>
   <p id="fixedPin" hidden>This firmware does not support a custom PIN.</p>
   <button id="changePin" class="secondary" hidden>Change PIN</button>
   <button id="access" class="secondary">Pair OSSM</button>
   <button id="forget" class="secondary" hidden>Forget pairing</button>
   <button id="reset" class="secondary">Reset preview</button>
+  <button class="secondary" data-panel="name" id="nameOption" hidden>Name of the OSSM</button>
+  <h3>Controls</h3>
   <button class="secondary" data-panel="safety" id="safetyOption" hidden>Safety limits</button>
   <button class="secondary" data-panel="presets" id="presetsOption" hidden>Presets</button>
-  <h3>Pattern</h3><p id="patternDesc"></p>
+  <h3>Motor and pattern</h3><p id="patternDesc"></p>
   <button class="secondary" data-panel="resistance" id="resistanceOption" hidden>Torque · Resistance</button>
+  <h3>Maintenance</h3>
   <button class="secondary" data-panel="graphs">Motion graph</button>
   <button class="secondary" data-panel="firmware">Firmware</button>
+  <h3>Advanced</h3>
+  <button class="secondary" data-panel="tuning" id="tuningOption" hidden>Motor tuning</button>
   <button class="secondary" data-panel="debug">Debug</button>
  </div>
  <div class="inside" id="resistancePanel" hidden>
@@ -325,11 +352,63 @@ progress{width:100%;accent-color:var(--purple)}
   <p id="trackingMessage" role="status"></p>
   <button class="primary" id="advDone">Done</button>
  </div>
+ <div class="inside" id="tuningPanel" hidden>
+  <p id="tuneIntro">Change one thing at a time. It applies right away; save it to keep it after a restart or an update.</p>
+  <button class="secondary" id="wizStart">Start the step-by-step guide</button>
+  <div id="wizHead" hidden>
+   <p class="wizstep" id="wizStep"></p>
+   <p class="wizimpact" id="wizImpact"></p>
+   <p id="wizText"></p>
+  </div>
+  <div id="wizDrive" hidden>
+   <button class="primary" id="wizToggle"></button>
+   <p id="wizLive" role="status"></p>
+  </div>
+  <section data-tune="rate">
+   <h3>Positions per second</h3>
+   <div class="seg" id="tuneRate" role="group" aria-label="Positions per second"></div>
+   <p id="tuneRateNow"></p>
+  </section>
+  <section data-tune="follow">
+   <h3>How the motor follows</h3>
+   <div class="seg" id="tuneFollow" role="group" aria-label="How the motor follows"><button data-v="curve">Own curve</button><button data-v="ff">Feedforward</button></div>
+   <div id="tuneFollowFaders"></div>
+   <p id="tuneFollowHint"></p>
+  </section>
+  <h3 id="tuneGainTitle">Stiffness</h3>
+  <section data-tune="speedP" id="tuneBox_speedP"></section>
+  <section data-tune="speedI" id="tuneBox_speedI"></section>
+  <section data-tune="positionP" id="tuneBox_positionP"></section>
+  <p id="tuneGainHint">Percent of the motor's own values. Lower is quieter but follows less tightly. If the motor starts to hum or shake, press Stop and go back to 100%.</p>
+  <section data-tune="soft">
+   <h3>Turns</h3>
+   <div id="tuneTurns"></div>
+  </section>
+  <div id="wizSummary" hidden></div>
+  <div class="wizrow" id="wizTry" hidden><button class="secondary" id="wizSuggest"></button><button class="secondary" id="wizCompare" aria-pressed="false">Compare with before</button></div>
+  <div id="wizMove" hidden>
+   <h3>Test strokes</h3>
+   <div class="fader"><label class="row" for="wizSpeed"><span>Speed</span><output id="wizSpeedVal" for="wizSpeed"></output></label><div class="range"><input type="range" id="wizSpeed" min="0" max="100" aria-label="Speed of the test strokes"></div></div>
+   <div class="fader"><label class="row" for="wizStroke"><span>Stroke</span><output id="wizStrokeVal" for="wizStroke"></output></label><div class="range"><input type="range" id="wizStroke" min="0" max="100" aria-label="Length of the test strokes"></div></div>
+  </div>
+  <p id="tuneMessage" role="status"></p>
+  <div class="wizrow" id="wizNav" hidden><button class="secondary" id="wizBack">Back</button><button class="primary" id="wizNext">Next</button></div>
+  <button class="secondary" id="wizKeep" hidden>Keep the standard settings</button>
+  <button class="primary" id="tuneSave">Save on the OSSM</button>
+  <button class="secondary" id="tuneReset">Back to standard</button>
+ </div>
  <div class="inside" id="presetsPanel" hidden>
   <p>A pattern with its sliders and Torque settings, kept on the OSSM for every device. Loading never starts the machine.</p>
   <div id="presetList"></div>
   <p id="presetMessage" role="status"></p>
  </div>
+ <form class="inside" id="namePanel" hidden autocomplete="off">
+  <label class="entry">Name<input id="ownName" maxlength="20" autocomplete="off" spellcheck="false"></label>
+  <p id="nameHint"></p>
+  <p>Every app and remote shows it. Anyone on your WiFi can see it.</p>
+  <p id="nameMessage" role="status"></p>
+  <button class="primary" id="nameSave" type="submit">Save name</button>
+ </form>
  <div class="inside" id="safetyPanel" hidden>
   <p>The most this machine may do, for every app and remote. The limits stay after a restart.</p>
   <div id="safetyFaders"></div>
@@ -341,13 +420,14 @@ progress{width:100%;accent-color:var(--purple)}
   <p id="accessNote"></p>
   <a id="helper" href="./ossm-setup.html" download>Download pairing helper</a>
   <div id="pairFields">
-   <p>Open the downloaded file in Chrome or Edge and choose USB or Bluetooth. You can also scan the QR code on the M5.</p>
+   <p class="desktopPair">On a computer, open the helper in Chrome or Edge and choose USB or Bluetooth.</p>
    <label class="entry">Or paste your pairing link or access key<input id="accessKey" type="password" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
   </div>
   <label class="entry"><span id="pinLabel"></span><input id="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off"></label>
   <label class="entry" id="repeatRow">Repeat PIN<input id="repeatPin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off"></label>
   <label id="rememberRow"><input type="checkbox" id="remember">Also remember the PIN on this device</label>
   <p id="accessMessage" role="status"></p>
+  <button class="secondary" id="keepWatching" type="button" hidden>Keep watching</button>
   <button class="primary" id="accessSubmit" type="submit"></button>
  </form>
  <div class="inside" id="graphsPanel" hidden>
@@ -375,10 +455,11 @@ progress{width:100%;accent-color:var(--purple)}
       <span>Motor</span><span id="stMotor">–</span>
       <span>Calibration</span><span id="stHoming">–</span>
       <span>Fault</span><span id="stFault">–</span>
-      <span>Torque limit</span><span id="stTorque">–</span>
+      <span>Motor output limit</span><span id="stTorque">–</span>
       <span>Commanded</span><span id="stPos">–</span>
       <span>Measured position</span><span id="stMeasured">–</span>
       <span>Position error</span><span id="stError">–</span>
+      <span>Resistance (Torque)</span><span id="stResist">–</span>
       <span>Motor current (paused)</span><span id="stAmps">–</span>
       <span>Recovery</span><span id="stRecovery">–</span>
       <span>Uptime</span><span id="stUptime">–</span>
@@ -400,7 +481,7 @@ progress{width:100%;accent-color:var(--purple)}
   <p class="notice" role="status" id="updateStatus"></p>
   <button id="install" class="primary" disabled>Stop and install OTA update</button>
  </div>
- <button id="sheetStop" class="danger" hidden>Stop OSSM</button>
+ <button id="sheetStop" class="danger" hidden>Motor off</button>
 </dialog>
 </main>
 <script type="module" src="./viewer.js"></script>

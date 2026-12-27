@@ -2,6 +2,7 @@
 
 pub use ossm::Rs485ModbusTransport;
 
+use ossm::tuning::{Gain, Gains};
 use ossm::{Board, MechanicalConfig, Rs485Motor, SelfHoming};
 
 #[derive(Debug)]
@@ -109,6 +110,11 @@ impl<M: Rs485Motor + SelfHoming> Board for Rs485Board<M> {
         Ok(Some((mm, amps)))
     }
 
+    fn position_reply(&mut self) -> Option<f64> {
+        let steps = self.motor.take_position_reply()?;
+        Some(self.mechanical.steps_to_mm(steps, self.motor.steps_per_rev()))
+    }
+
     async fn recovery_limits(&mut self, limits: Option<(f64, f64)>) -> Result<(), Self::Error> {
         let scale = 60.0 / self.mechanical.mm_per_rev() as f64;
         let motor_limits = limits.map(|(speed, accel)| (
@@ -116,6 +122,22 @@ impl<M: Rs485Motor + SelfHoming> Board for Rs485Board<M> {
             (accel * scale).clamp(1.0, 50000.0) as u16,
         ));
         self.motor.tracking_limits(motor_limits).await.map_err(BoardError::Motor)
+    }
+
+    async fn drive_gains(&mut self) -> Result<Option<Gains>, Self::Error> {
+        self.motor.read_gains().await.map_err(BoardError::Motor)
+    }
+
+    async fn set_drive_gain(&mut self, gain: Gain, value: u16) -> Result<(), Self::Error> {
+        self.motor.write_gain(gain, value).await.map_err(BoardError::Motor)
+    }
+
+    async fn set_drive_ramp(&mut self, ramp: u16) -> Result<(), Self::Error> {
+        self.motor.set_ramp(ramp).await.map_err(BoardError::Motor)
+    }
+
+    fn ramp_limit_mm_s2(&self, ramp: u16) -> Option<f64> {
+        ossm::tuning::is_curve(ramp).then(|| f64::from(ramp) / 60.0 * self.mechanical.mm_per_rev() as f64)
     }
 
     async fn tick(&mut self) -> Result<(), Self::Error> {

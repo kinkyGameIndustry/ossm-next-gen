@@ -46,6 +46,31 @@ pub enum M5Command {
     Heartbeat = 99,
 }
 
+/// The WiFi commands (`docs/device-link.md`): only in device link frames, so
+/// they are no [`M5Command`] and a 36-byte packet can not carry them.
+pub const LINK_SETUP: i32 = 40;
+pub const LINK_DIRECT: i32 = 41;
+pub const LINK_HOME: i32 = 42;
+pub const LINK_FORGET: i32 = 43;
+/// Pairing apps, in the same way
+pub const PAIR_WINDOW: i32 = 44;
+pub const PAIR_ALLOW: i32 = 45;
+pub const PAIR_REFUSE: i32 = 46;
+pub const PAIR_FORGET: i32 = 47;
+pub const LINK_NEW_KEY: i32 = 48;
+pub const PAIR_LIST: i32 = 49;
+/// Take over from whoever operates the machine, which pauses it
+pub const TAKE_OVER: i32 = 50;
+/// A name for the machine, in a frame of its own size
+pub const RENAME: i32 = 51;
+
+impl M5Command {
+    /// The command with this number, `None` if this firmware does not know it.
+    pub fn from_number(number: i32) -> Option<Self> {
+        Self::try_read_from_bytes(&number.to_ne_bytes()).ok()
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct M5Packet {
@@ -78,11 +103,13 @@ impl M5Packet {
     /// `pattern` = the current pattern on the remote's original roller.
     ///
     /// `command` is [`HEARTBEAT_MARKER`], not `Heartbeat`: it tells the remote
-    /// that this is ossm-rs.
+    /// that this is ossm-rs. `value` = 1: it takes the frames of
+    /// [`frames`](crate::frames).
     pub fn heartbeat(config: &RemoteConfig, current_engine_pattern: u32) -> Self {
         let remote_idx = engine_to_remote(current_engine_pattern).unwrap_or(0);
         Self {
             command: HEARTBEAT_MARKER,
+            value: 1.0,
             connected: true,
             target: M5_ID,
             speed: config.max_velocity_mm_s as f32,

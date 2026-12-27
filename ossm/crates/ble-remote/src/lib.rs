@@ -14,6 +14,9 @@ use core::{
 
 pub mod improv;
 pub mod provisioning;
+pub mod sector;
+pub mod wifi_plan;
+pub mod wifi_record;
 
 pub const CONNECTIONS_MAX: usize = 1;
 pub const L2CAP_CHANNELS_MAX: usize = 2;
@@ -33,6 +36,7 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_radio::ble::controller::BleConnector;
 use heapless::String;
 use log::{debug, error, info, warn};
+use modes::machine::{self, Client};
 use modes::{ModeKey, OssmMode, Rejected, RemoteHandle, Status};
 use pattern_engine::{EnginePhase, PatternEvent, PatternUpdate, pattern_description, pattern_list};
 use static_cell::StaticCell;
@@ -132,7 +136,7 @@ struct OssmService {
 
     /// Key every WebSocket client needs. Encrypted link only.
     #[characteristic(uuid = ACCESS_KEY_UUID, read)]
-    access_key: String<{ provisioning::ACCESS_KEY_LENGTH }>,
+    access_key: String<{ provisioning::ACCESS_KEY_ROOM }>,
 }
 
 /// The pattern list characteristic: `[{"name":"Simple Stroke","idx":0},...]`
@@ -178,17 +182,24 @@ type BleStack = trouble_host::Stack<
 
 /// Bumped whenever the GATT services change. Without a Service Changed
 /// characteristic (trouble-host has none) clients may keep the services they
-/// found at an address forever, so each layout gets its own address.
+/// found at an address forever, so each layout gets its own address. Below 4:
+/// remotes recognize the machine by the rest (`docs/device-link.md`,
+/// "Bluetooth Address").
 const GATT_LAYOUT: u8 = 2;
+const _: () = assert!(GATT_LAYOUT < 4);
 
 /// A random static address that stays the same for this chip (`mac`) and
 /// GATT layout.
 fn stable_address(mac: [u8; 6]) -> Address {
+    Address::random(address_bytes(mac))
+}
+
+fn address_bytes(mac: [u8; 6]) -> [u8; 6] {
     // Least significant byte first; a static address has the top two bits set
     let mut address = [mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]];
     address[0] ^= GATT_LAYOUT;
     address[5] |= 0xC0;
-    Address::random(address)
+    address
 }
 
 /// `mac`: the chip's MAC address, see [`stable_address`].
@@ -358,9 +369,11 @@ pub async fn ble_events_task(
                     }
                 }
 
-                if controlled.get() {
+                // Nor may one that only watched
+                if controlled.get() && machine::shared().operator().is_none_or(|operator| operator == Client::Ble) {
                     remote.lost().await;
                 }
+                machine::shared().release(Client::Ble);
                 info!("BLE session ended");
             }
             Err(err) => {
@@ -955,9 +968,17 @@ fn parse_command(command: &str) -> Option<BleCommand> {
     }
 }
 
-/// Returns whether to reply `ok:`.
+/// Returns whether to reply `ok:`. A command that starts the machine or
+/// changes how it moves makes the remote the operator, see `docs/device-link.md`.
+/// While another client operates a machine that moves, only stopping works.
 async fn apply_command(command: BleCommand, remote: &'static Remote) -> bool {
     let mode = remote.status().mode;
+    // Stopping is for everyone. The app also starts at every connect, which
+    // changes nothing when something plays already.
+    if !matches!(command, BleCommand::Menu | BleCommand::StartPatterns) && !may_operate(remote) {
+        info!("Not over Bluetooth: another client operates the machine");
+        return false;
+    }
     match command {
         BleCommand::StartPatterns => start_patterns(remote).await,
         BleCommand::Menu => match mode {
@@ -968,6 +989,7 @@ async fn apply_command(command: BleCommand, remote: &'static Remote) -> bool {
         BleCommand::SetPattern(idx) => match remote.send(PatternEvent::Play(idx)).await {
             Ok(()) => {
                 LAST_PATTERN.store(idx, Ordering::Relaxed);
+                claim_pattern(idx);
                 true
             }
             // The app only picks patterns while playing; outside pattern
@@ -981,7 +1003,10 @@ async fn apply_command(command: BleCommand, remote: &'static Remote) -> bool {
             ) => false,
         },
         BleCommand::Update(update) => match remote.send(update).await {
-            Ok(()) => true,
+            Ok(()) => {
+                machine::shared().claim(Client::Ble);
+                true
+            }
             // Values sent outside pattern mode are dropped: pattern mode
             // starts at speed 0, so a dropped value can't make it faster.
             Err(Rejected::NotAccepted) => true,
@@ -1004,13 +1029,146 @@ async fn start_patterns(remote: &'static Remote) -> bool {
     }
     match remote.status().engine {
         EnginePhase::Playing(_) | EnginePhase::Paused(_) | EnginePhase::Homing | EnginePhase::Manual => true,
+        EnginePhase::Idle | EnginePhase::Ready if !may_operate(remote) => false,
         EnginePhase::Idle | EnginePhase::Ready => {
             let idx = LAST_PATTERN.load(Ordering::Relaxed);
-            remote.send(PatternEvent::Play(idx)).await.is_ok()
+            let started = remote.send(PatternEvent::Play(idx)).await.is_ok();
+            if started {
+                claim_pattern(idx);
+            }
+            started
         }
     }
 }
 
+/// Whether the Bluetooth remote may operate the machine now. It has no way to
+/// ask to take over: at standstill its commands do.
+fn may_operate(remote: &Remote) -> bool {
+    let machine = machine::shared();
+    let status = machine.engine_status(remote.status().engine);
+    machine.may_operate(Client::Ble, &status, false)
+}
+
+/// The Bluetooth remote played pattern `idx`.
+fn claim_pattern(idx: usize) {
+    machine::shared().claim(Client::Ble);
+    machine::shared().choose_pattern(idx);
+}
+
 pub fn is_ble_connected() -> bool {
     CONNECTED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Waker};
+    use embassy_time::MockDriver;
+    use modes::machine::operator_name;
+    use modes::{Modes, PatternInput, RemoteId, Scope, SupervisorCell, patterns};
+    use ossm::{MechanicalConfig, MotionChannels, MotionLimits};
+    use pattern_engine::PatternEngine;
+    use std::boxed::Box;
+
+    /// Of the examples in `docs/device-link/frames.txt`; the M5 remote's tests
+    /// have the same one.
+    #[test]
+    fn the_address_shows_the_device_id() {
+        let mut address = address_bytes([0x24, 0x58, 0x7c, 0x7c, 0x42, 0xab]);
+        address.reverse();
+        assert_eq!(address, [0xe4, 0x58, 0x7c, 0x7c, 0x42, 0xa9]);
+    }
+
+    /// What a remote reads over Bluetooth is what was set, also after another
+    /// value: see `provisioning::ACCESS_KEY_ROOM`.
+    #[test]
+    fn a_remote_reads_the_whole_access_key() {
+        let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+            name: "OSSM",
+            appearance: &appearance::motorized_device::GENERIC_MOTORIZED_DEVICE,
+        }))
+        .unwrap();
+        let service = &server.ossm_service;
+        for fill in ["A", "b"] {
+            let key = fill.repeat(provisioning::ACCESS_KEY_LENGTH);
+            provisioning::set_access_key(&key);
+            server.set(&service.access_key, &provisioning::access_key()).unwrap();
+            assert_eq!(server.get(&service.access_key).unwrap().as_str(), key);
+        }
+    }
+
+    /// The app's commands against the real supervisor: which of them make it
+    /// the operator.
+    #[test]
+    fn commands_that_start_or_change_motion_claim_the_machine() {
+        let (receiver, _, motion) = Box::leak(Box::new(MotionChannels::new())).split();
+        let (runner, _, sender) = Box::leak(Box::new(PatternEngine::new())).split();
+        let board = sim_board::SimBoard::new(
+            sim_motor::SimMotor::new(),
+            Box::leak(Box::new(MechanicalConfig::default())),
+        );
+        let mut controller = receiver.into_controller(board, MotionLimits::default(), 0.01);
+        let modes = Modes::new().mode(OssmMode::Patterns, patterns).start_in(OssmMode::Patterns);
+        let (supervisor, remotes) = Box::leak(Box::new(SupervisorCell::new())).init(modes, sender);
+        let scope = Scope::new().sends::<PatternInput>().switches_modes();
+        let remote: &'static Remote = Box::leak(Box::new(remotes.handle(RemoteId::Radr, scope)));
+
+        let mut scenario = pin!(async {
+            let send = async |text: &str| {
+                let ok = apply_command(parse_command(text).unwrap(), remote).await;
+                Timer::after_millis(500).await;
+                ok
+            };
+            let operator = || operator_name(machine::shared().operator());
+            assert_eq!(operator(), "free");
+            assert!(send("go:strokeEngine").await);
+            assert_eq!(operator(), "ble");
+            // It plays already: the app says it twice at every connect
+            let m5 = Client::M5([1; 6]);
+            machine::shared().claim(m5);
+            assert!(send("go:strokeEngine").await);
+            assert_eq!(operator(), "m5");
+            // While the M5 moves it nothing changes from here
+            let before = remote.status();
+            assert!(!send("set:speed:20").await);
+            assert!(!send("set:pattern:4").await);
+            assert_eq!((operator(), remote.status()), ("m5", before));
+            // Paused: it can take over
+            remote.send(PatternEvent::Pause).await.unwrap();
+            Timer::after_millis(500).await;
+            assert!(send("set:speed:20").await);
+            assert_eq!(operator(), "ble");
+            assert!(send("set:pattern:4").await);
+            assert_eq!(operator(), "ble");
+            assert_eq!(machine::shared().pattern(remote.status().engine), 4);
+            // Refused, and stopping
+            assert!(!send("set:pattern:99").await);
+            machine::shared().claim(m5);
+            assert!(send("go:menu").await);
+            assert_eq!(remote.status().mode, ModeKey::Idle);
+            // Dropped, as no mode takes it
+            assert!(send("set:speed:20").await);
+            assert_eq!(operator(), "m5");
+        });
+        let mut motor = pin!(async {
+            let mut tick = Ticker::every(Duration::from_millis(10));
+            loop {
+                controller.update().await.unwrap();
+                tick.next().await;
+            }
+        });
+        let mut run = pin!(supervisor.run(motion, runner));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..10_000 {
+            assert!(motor.as_mut().poll(&mut cx).is_pending());
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            if scenario.as_mut().poll(&mut cx).is_ready() {
+                return;
+            }
+            MockDriver::get().advance(Duration::from_millis(5));
+        }
+        panic!("scenario stalled at {:?}", remote.status());
+    }
 }

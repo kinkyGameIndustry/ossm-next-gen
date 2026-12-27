@@ -137,6 +137,42 @@ pub fn keep_previous_log() -> &'static str {
     }
 }
 
+/// Set for the next start only: Bluetooth on and off the home WiFi, so a
+/// remote can change the WiFi settings
+const SETUP_MAGIC: u32 = 0x5E70_0551;
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut SETUP_NEXT: [u32; 2] = [0; 2];
+
+/// Restarts into the WiFi setup.
+#[cfg(feature = "websocket")]
+pub fn restart_into_setup() -> ! {
+    // SAFETY: plain u32 stores, read again only at the next start
+    unsafe { addr_of_mut!(SETUP_NEXT).write_volatile([SETUP_MAGIC, !SETUP_MAGIC]) };
+    esp_hal::system::software_reset()
+}
+
+/// Whether this start is one from [`restart_into_setup`]. True once.
+#[cfg(feature = "websocket")]
+pub fn take_setup() -> bool {
+    // SAFETY: as above; nothing else runs yet
+    let asked = unsafe {
+        let asked = addr_of!(SETUP_NEXT).read_volatile();
+        addr_of_mut!(SETUP_NEXT).write_volatile([0; 2]);
+        asked
+    };
+    asked == [SETUP_MAGIC, !SETUP_MAGIC] && restarted_by_itself()
+}
+
+/// The machine restarted without anyone being there: not switched on, and
+/// not reset over USB.
+#[cfg(feature = "websocket")]
+pub fn restarted_by_itself() -> bool {
+    !matches!(
+        esp_hal::system::reset_reason(),
+        Some(SocResetReason::ChipPowerOn | SocResetReason::CoreUsbUart | SocResetReason::CoreUsbJtag)
+    )
+}
+
 fn read(idx: usize) -> u32 {
     // SAFETY: plain u32 accesses; only core 0 and the panic handler write
     unsafe { addr_of_mut!(RECORD[idx]).read_volatile() }

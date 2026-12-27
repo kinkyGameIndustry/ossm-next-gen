@@ -1,7 +1,9 @@
 //! Minimal HTTP/1.1 + WebSocket (RFC 6455) server.
 
-use core::cell::Cell;
+use alloc::boxed::Box;
+use core::cell::{Cell, RefCell};
 use core::fmt::Write as _;
+use core::pin::pin;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use base64::Engine as _;
@@ -16,6 +18,8 @@ use embassy_sync::{
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use heapless::{String, Vec};
 use log::{debug, info, warn};
+use modes::access::{self, AppId, Asked, Outcome, PairedApp};
+use modes::machine::{self, App, Client, CommandResult, MachineStatus, until_still};
 use modes::{ModeKey, OssmMode, PatternAction, Rejected};
 use ossm::{MotionObserver, MotionPhase, MotionSampleSubscriber};
 use pattern_engine::{
@@ -26,7 +30,8 @@ use sha2::Sha256;
 
 use crate::WebRemote;
 use crate::control::{self, Command};
-use crate::secure::{self, Cipher, PROOF_LENGTH, SALT_LENGTH, TAG_LENGTH};
+use crate::pairing::{self, Responder};
+use crate::secure::{self, AccessKey, Cipher, PROOF_LENGTH, SALT_LENGTH, TAG_LENGTH, decode_base64, push_base64};
 use crate::update;
 use crate::{CONNECTIONS, HTTP_PORT, MAX_CLIENTS, MachineInfo, Security, json};
 
@@ -81,7 +86,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Connected WebSocket clients, reported in `status`
-static CLIENTS: AtomicU8 = AtomicU8::new(0);
+pub(crate) static CLIENTS: AtomicU8 = AtomicU8::new(0);
 
 type PongSignal = Signal<NoopRawMutex, Vec<u8, MAX_CONTROL_PAYLOAD>>;
 type Reply = String<96>;
@@ -95,7 +100,132 @@ struct Session {
     failures: Cell<u8>,
     /// Whether this connection controls the machine
     controlling: Cell<bool>,
+    /// What the client said it is when it took control
+    who: Cell<Who>,
     last_message: Cell<Instant>,
+    /// The app with a key of its own, and that key. `None`: the shared key
+    paired: Option<(AppId, AccessKey)>,
+    /// The question for control that waits on the remote, and what the client
+    /// said it is
+    asked: RefCell<Option<(Asked<'static>, Who)>>,
+}
+
+/// What a client says it is when it wants control.
+#[derive(Clone, Copy)]
+struct Who {
+    app: App,
+    /// The M5 remote of which this connection is a part
+    remote: Option<[u8; 6]>,
+    /// Whether it wants to take over from another one. `None`: an older
+    /// client, that does not know about that
+    take: Option<bool>,
+}
+
+impl Who {
+    const UNKNOWN: Self = Self { app: App::Other, remote: None, take: None };
+
+    fn is_older_app(&self) -> bool {
+        self.app == App::Other && self.take.is_none()
+    }
+
+    fn client(&self, id: usize) -> Client {
+        match self.remote {
+            Some(mac) => Client::M5(mac),
+            None => Client::Web { id: id as u8, app: self.app },
+        }
+    }
+}
+
+impl Session {
+    fn new(id: usize, paired: Option<(AppId, AccessKey)>) -> Self {
+        Self {
+            id,
+            failures: Cell::new(0),
+            controlling: Cell::new(false),
+            who: Cell::new(Who::UNKNOWN),
+            last_message: Cell::new(Instant::now()),
+            paired,
+            asked: RefCell::new(None),
+        }
+    }
+
+    /// Takes control, which the client may: from another one only when it says
+    /// so, and then the machine pauses first. `Err`: why not.
+    async fn take_control(&self, who: Who, remote: &WebRemote, motion: &MotionObserver) -> Result<(), &'static str> {
+        let machine = machine::shared();
+        let me = who.client(self.id);
+        let revoking = !self.controlling.get() && control::controller() == Some(self.id);
+        let other_app = control::controller().is_some_and(|id| id != self.id);
+        let other = machine.operator().is_some_and(|operator| operator != me && operator != self.client());
+        if revoking {
+            return Err("busy");
+        }
+        if who.take == Some(true) && who.remote.is_none() && (other || other_app) {
+            let hand_over = machine.hand_over().ok_or("busy")?;
+            let _ = remote.send(PatternEvent::Pause).await;
+            if !until_still(|| machine_status(motion, remote)).await {
+                warn!("Client {} did not take over: the machine still moves", self.id);
+                return Err("moving");
+            }
+            control::take_over(self.id);
+            hand_over.to(me);
+            info!("Client {} took over", self.id);
+        } else {
+            // An older client gets control beside another operator, but only
+            // moves the machine once that one let it stand still
+            if (who.take.is_some() && other) || !control::take(self.id) {
+                return Err("busy");
+            }
+            if self.client() != me {
+                machine.release(self.client());
+            }
+            machine.take_control(me);
+        }
+        self.who.set(who);
+        self.controlling.set(true);
+        info!("Client {} controls the machine", self.id);
+        Ok(())
+    }
+
+    fn client(&self) -> Client {
+        self.who.get().client(self.id)
+    }
+
+    /// Whether this client has control. Another one can take it at any moment.
+    fn in_control(&self) -> bool {
+        self.controlling.get()
+            && control::controller() == Some(self.id)
+            && machine::shared().in_control() == Some(self.client())
+    }
+
+    /// Whether the machine must pause without this client: nobody else
+    /// operates it.
+    fn operates(&self) -> bool {
+        machine::shared().operator().is_none_or(|operator| operator == self.client())
+    }
+
+    /// Whether this client may move the machine, or change how it moves.
+    fn may_operate(&self, motion: &MotionObserver, remote: &WebRemote) -> bool {
+        self.in_control()
+            && machine::shared().may_operate(self.client(), &machine_status(motion, remote), self.who.get().take.is_some())
+    }
+
+    /// This client no longer controls the machine, nor operates it.
+    fn release_control(&self) {
+        self.controlling.set(false);
+        control::release(self.id);
+        machine::shared().release_control(self.client());
+        self.who.set(Who::UNKNOWN);
+    }
+
+    /// A command that starts the machine or changes how it moves was
+    /// accepted. Not when control was lost while it was carried out.
+    fn claim(&self) {
+        // The M5 remote itself says when it operates
+        if self.in_control() && self.who.get().remote.is_none() {
+            machine::shared().claim(self.client());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -107,6 +237,8 @@ enum ServerError {
     /// The client does not know the access key, or sent a message that does
     /// not decrypt
     Unauthorized,
+    /// The key of its own that the client has is not known (any more)
+    Forgotten,
     /// The peer violated the HTTP or WebSocket protocol
     Protocol(&'static str),
 }
@@ -135,6 +267,17 @@ pub async fn status_task(stack: Stack<'static>) {
 /// One instance handles one connection at a time.
 #[embassy_executor::task(pool_size = CONNECTIONS)]
 pub async fn connection_task(
+    id: usize,
+    stack: Stack<'static>,
+    motion: MotionObserver,
+    remote: &'static WebRemote,
+    info: MachineInfo,
+    security: Security,
+) {
+    serve(id, stack, motion, remote, info, security).await
+}
+
+pub(crate) async fn serve(
     id: usize,
     stack: Stack<'static>,
     motion: MotionObserver,
@@ -292,18 +435,25 @@ async fn handle_connection(
         write_all_socket(socket, response.as_bytes()).await?;
 
         info!("Telemetry client connected ({:?})", socket.remote_endpoint());
-        let session = Session {
-            id,
-            failures: Cell::new(0),
-            controlling: Cell::new(false),
-            last_message: Cell::new(Instant::now()),
-        };
-        let result = run_websocket(socket, samples, motion, remote, info, security, &session).await;
+        let result = run_websocket(socket, samples, motion, remote, info, security, id).await;
         info!("Telemetry client disconnected ({:?})", socket.remote_endpoint());
         return result;
     }
 
     let path = path.split('?').next().unwrap_or("");
+    if path == "/device" {
+        let mut body: String<224> = String::new();
+        let version = update::firmware().map_or("", |firmware| firmware.version);
+        json::device(machine::shared(), version, machine::shared().access.is_open(Instant::now()), &mut body);
+        let mut header: String<160> = String::new();
+        let _ = write!(
+            header,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        write_all_socket(socket, header.as_bytes()).await?;
+        return write_all_socket(socket, body.as_bytes()).await;
+    }
     match ASSETS.iter().find(|asset| asset.path == path) {
         Some(asset) if cached_etag == Some(asset.etag) => {
             // The browser has this version: no need to send it again
@@ -499,7 +649,7 @@ async fn run_websocket(
     remote: &WebRemote,
     info: &MachineInfo,
     security: &Security,
-    session: &Session,
+    id: usize,
 ) -> Result<(), ServerError> {
     let pong = PongSignal::new();
     let replies = Replies::new();
@@ -511,49 +661,51 @@ async fn run_websocket(
         handshake(&mut reader, &mut writer, security),
     )
     .await;
-    let (mut send, mut receive) = match handshake {
-        Ok(Ok(ciphers)) => ciphers,
-        Ok(Err(ServerError::Unauthorized)) => {
-            warn!("Client {} does not know the access key", session.id);
+    let (mut send, mut receive, paired) = match handshake {
+        Ok(Ok(Opened::Session(send, receive, paired))) => (send, receive, paired),
+        Ok(Ok(Opened::Pair(start))) => {
+            // On the heap: every connection has room for its own future, and
+            // this is rare
+            return Box::pin(pair(&mut reader, &mut writer, start, motion, remote, security.random)).await;
+        }
+        Ok(Err(err @ (ServerError::Unauthorized | ServerError::Forgotten))) => {
+            warn!("Client {} does not know a key: {:?}", id, err);
             // Slows down guessing
             Timer::after(Duration::from_secs(1)).await;
-            send_frame(&mut writer, OPCODE_TEXT, br#"{"type":"handshake","ok":false}"#).await?;
+            let answer: &[u8] = match err {
+                ServerError::Forgotten => br#"{"type":"handshake","ok":false,"reason":"forgotten"}"#,
+                _ => br#"{"type":"handshake","ok":false}"#,
+            };
+            send_frame(&mut writer, OPCODE_TEXT, answer).await?;
             send_frame(&mut writer, OPCODE_CLOSE, &CLOSE_UNAUTHORIZED.to_be_bytes()).await?;
-            return Err(ServerError::Unauthorized);
+            return Err(err);
         }
         Ok(Err(err)) => return Err(err),
         Err(_) => return Err(ServerError::Protocol("handshake timed out")),
     };
 
+    let session = &Session::new(id, paired);
+    let access = &machine::shared().access;
+    let granted = paired.map(|(app, _)| access.granted(&app));
+
     // The first encrypted message: decrypting it proves the client talks to
     // the machine
-    let mut hello = json::hello(info, control::code().is_some()).into_bytes();
+    let mut hello = json::hello(info, control::code().is_some(), machine::shared(), granted).into_bytes();
     let len = hello.len();
     hello.resize(len + TAG_LENGTH, 0);
     send_sealed(&mut writer, &mut send, &mut hello, len).await?;
+    drop(hello);
 
-    // What the previous run logged last (e.g. one that hung and was restarted
-    // by the watchdog), in parts that fit a message
-    let previous_log = crate::diagnostics::previous_log();
-    if !previous_log.is_empty() {
-        let mut buf = [0u8; MAX_MESSAGE + TAG_LENGTH];
-        let mut message: Message = String::new();
-        let mut rest = previous_log;
-        let mut part = 0u32;
-        while !rest.is_empty() {
-            let mut take = rest.len().min(BOOT_LOG_PART);
-            while !rest.is_char_boundary(take) {
-                take -= 1;
+    // Counted as connected until this ends, also when it is dropped
+    let _online = match paired {
+        Some((app, key)) => {
+            if !access.connected(&app, &key, Instant::now()) {
+                return Err(ServerError::Forgotten);
             }
-            message.clear();
-            let _ = write!(message, r#"{{"type":"bootlog","part":{},"text":""#, part);
-            json::push_escaped(&mut message, &rest[..take]);
-            let _ = message.push_str(r#""}"#);
-            send_text(&mut writer, &mut send, &mut buf, &message).await?;
-            rest = &rest[take..];
-            part += 1;
+            Some(Online { app, key })
         }
-    }
+        None => None,
+    };
 
     CLIENTS.fetch_add(1, Ordering::Relaxed);
     // The heartbeat check runs beside reading, not in the writer: a write
@@ -561,12 +713,12 @@ async fn run_websocket(
     let reading = async {
         match select(
             read_loop(&mut reader, &mut receive, &pong, session, remote, motion, security.random, &replies),
-            heartbeat_loop(session, remote, &replies),
+            heartbeat_loop(session, remote, motion, &replies),
         )
         .await
         {
             Either::First(result) => result,
-            Either::Second(never) => match never {},
+            Either::Second(()) => Err(ServerError::Forgotten),
         }
     };
     let result = select(
@@ -579,17 +731,23 @@ async fn run_websocket(
     // A controlling client that disconnects pauses the machine: it stops
     // moving but stays homed, so the next controller can resume
     if control::controller() == Some(session.id) {
-        warn!("Controlling client disconnected, pausing");
-        remote.lost().await;
-        control::release(session.id);
-        session.controlling.set(false);
+        warn!("Controlling client disconnected");
+        if session.operates() {
+            remote.lost().await;
+        }
     }
+    session.release_control();
+    session.asked.take();
 
     match result {
         // The client sent a close frame: reply with a close frame (RFC 6455 5.5.1)
         Either::First(Ok(())) => {
             send_frame(&mut writer, OPCODE_CLOSE, &1000u16.to_be_bytes()).await?;
             Ok(())
+        }
+        Either::First(Err(ServerError::Forgotten)) => {
+            send_frame(&mut writer, OPCODE_CLOSE, &CLOSE_UNAUTHORIZED.to_be_bytes()).await?;
+            Err(ServerError::Forgotten)
         }
         Either::First(Err(ServerError::Unauthorized)) => {
             warn!("Message from client {} did not decrypt", session.id);
@@ -604,13 +762,151 @@ async fn run_websocket(
 /// Close code for clients without the access key (application range, RFC 6455 7.4.2)
 const CLOSE_UNAUTHORIZED: u16 = 4001;
 
+/// A paired app that is connected.
+struct Online {
+    app: AppId,
+    key: AccessKey,
+}
+
+impl Drop for Online {
+    fn drop(&mut self) {
+        machine::shared().access.disconnected(&self.app, &self.key, Instant::now());
+    }
+}
+
+/// What a client wants with its connection.
+enum Opened {
+    /// The `(send, receive)` ciphers, and the app when the key was its own
+    Session(Cipher, Cipher, Option<(AppId, AccessKey)>),
+    /// A key of its own. `None`: the message makes no sense
+    Pair(Option<Box<pairing::Start>>),
+}
+
+/// Reads the next message that is not a ping. `Closed` when the client closes.
+async fn read_message(
+    reader: &mut TcpReader<'_>,
+    payload: &mut Vec<u8, MAX_TEXT_PAYLOAD>,
+) -> Result<Frame, ServerError> {
+    loop {
+        let frame = read_frame(reader, payload).await?;
+        match frame.opcode {
+            OPCODE_PING | OPCODE_PONG => {}
+            OPCODE_CLOSE => return Err(ServerError::Closed),
+            _ => return Ok(frame),
+        }
+    }
+}
+
+/// Tells an app that wants to pair how it went, and closes.
+async fn end_pairing(writer: &mut TcpWriter<'_>, state: &str) -> Result<(), ServerError> {
+    info!("Pairing an app: {}", state);
+    let mut message: Message = String::new();
+    let _ = write!(message, r#"{{"type":"pair","state":"{}"}}"#, state);
+    send_frame(writer, OPCODE_TEXT, message.as_bytes()).await?;
+    send_frame(writer, OPCODE_CLOSE, &1000u16.to_be_bytes()).await
+}
+
+/// How often is looked whether the user answered
+const ANSWER_CHECK: Duration = Duration::from_millis(100);
+/// The app is to hear that it is allowed after it is stored, but not to wait
+/// for a flash that does not work
+const STORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Gives an app a key of its own, when the user allows it on the remote. See
+/// [`pairing`].
+async fn pair(
+    reader: &mut TcpReader<'_>,
+    writer: &mut TcpWriter<'_>,
+    start: Option<Box<pairing::Start>>,
+    motion: &MotionObserver,
+    remote: &WebRemote,
+    random: fn(&mut [u8]),
+) -> Result<(), ServerError> {
+    let Some(start) = start else { return end_pairing(writer, "invalid").await };
+    let machine = machine::shared();
+    let access = &machine.access;
+    // Calculating holds up everything else on this core for a moment
+    if !crate::persist::still(motion, remote) {
+        return end_pairing(writer, "moving").await;
+    }
+    // From here on the attempt ends, and with it the window, when this returns
+    let attempt = match access.begin(&start.app, Instant::now()) {
+        Ok(attempt) => attempt,
+        Err(refusal) => return end_pairing(writer, refusal.name()).await,
+    };
+    let responder = Responder::new(&start, &machine.id().0, random);
+    let mut message: Message = String::new();
+    let _ = write!(
+        message,
+        r#"{{"type":"pair","state":"started","id":"{}","name":"{}","key":""#,
+        machine.id(),
+        machine.name(),
+    );
+    push_base64(&mut message, &responder.key);
+    let _ = message.push_str(r#"","commit":""#);
+    push_base64(&mut message, &responder.commit());
+    let _ = message.push_str(r#""}"#);
+    send_frame(writer, OPCODE_TEXT, message.as_bytes()).await?;
+
+    let mut payload: Vec<u8, MAX_TEXT_PAYLOAD> = Vec::new();
+    let answer = embassy_time::with_timeout(HANDSHAKE_TIMEOUT, read_message(reader, &mut payload)).await;
+    let Ok(answer) = answer else { return end_pairing(writer, "invalid").await };
+    let answer = answer?;
+    let nonce = (answer.opcode == OPCODE_TEXT && answer.complete)
+        .then(|| core::str::from_utf8(&payload).ok().and_then(pairing::parse_nonce))
+        .flatten();
+    let Some(nonce) = nonce else { return end_pairing(writer, "invalid").await };
+    if !crate::persist::still(motion, remote) {
+        return end_pairing(writer, "moving").await;
+    }
+    let app = PairedApp { id: start.app, name: start.name, key: responder.access_key(&nonce) };
+    let mut number = [0; 4];
+    random(&mut number);
+    // The code is on the remote from here on
+    let asked = attempt.ask(app, responder.code(&nonce), access::request_number(number), Instant::now());
+    message.clear();
+    let _ = message.push_str(r#"{"type":"pair","state":"waiting","nonce":""#);
+    push_base64(&mut message, responder.nonce());
+    let _ = write!(message, r#"","seconds":{}}}"#, access::ANSWER_TIME.as_secs());
+    send_frame(writer, OPCODE_TEXT, message.as_bytes()).await?;
+    info!("{} wants to pair", start.name.as_str());
+
+    let outcome = {
+        // One future for the whole wait: a frame can come in parts
+        let mut gone = pin!(read_message(reader, &mut payload));
+        loop {
+            if let Some(outcome) = asked.outcome(Instant::now()) {
+                break outcome;
+            }
+            if let Either::First(message) = select(&mut gone, Timer::after(ANSWER_CHECK)).await {
+                // It closed, or says something while it has to wait
+                message?;
+                return Err(ServerError::Protocol("message while pairing"));
+            }
+        }
+    };
+    let state = match outcome {
+        Outcome::Allowed => {
+            let _ = embassy_time::with_timeout(STORE_TIMEOUT, async {
+                while access.to_store().is_some() {
+                    Timer::after(ANSWER_CHECK).await;
+                }
+            })
+            .await;
+            "allowed"
+        }
+        Outcome::Refused | Outcome::Cancelled => "refused",
+        Outcome::Expired => "expired",
+    };
+    end_pairing(writer, state).await
+}
+
 /// Authenticates the client and agrees on the session keys, see [`secure`].
-/// Returns the `(send, receive)` ciphers.
 async fn handshake(
     reader: &mut TcpReader<'_>,
     writer: &mut TcpWriter<'_>,
     security: &Security,
-) -> Result<(Cipher, Cipher), ServerError> {
+) -> Result<Opened, ServerError> {
     let mut server_salt = [0u8; SALT_LENGTH];
     (security.random)(&mut server_salt);
 
@@ -625,48 +921,36 @@ async fn handshake(
     send_frame(writer, OPCODE_TEXT, message.as_bytes()).await?;
 
     let mut payload: Vec<u8, MAX_TEXT_PAYLOAD> = Vec::new();
-    let frame = loop {
-        let frame = read_frame(reader, &mut payload).await?;
-        // Pings may come before the answer
-        if frame.opcode == OPCODE_PING || frame.opcode == OPCODE_PONG {
-            continue;
-        }
-        break frame;
-    };
-    if frame.opcode == OPCODE_CLOSE {
-        return Err(ServerError::Closed);
-    }
+    let frame = read_message(reader, &mut payload).await?;
     if frame.opcode != OPCODE_TEXT || !frame.complete {
         return Err(ServerError::Unauthorized);
     }
 
     let text = core::str::from_utf8(&payload).map_err(|_| ServerError::Unauthorized)?;
-    if control::string_field(text, "type") != Some("handshake") {
-        return Err(ServerError::Unauthorized);
+    match control::string_field(text, "type") {
+        Some("handshake") => {}
+        Some("pair") => return Ok(Opened::Pair(pairing::Start::parse(text).map(Box::new))),
+        _ => return Err(ServerError::Unauthorized),
     }
+    // An app with a key of its own says which it is
+    let paired = match control::string_field(text, "client") {
+        Some(client) => {
+            let app = update::parse_hex(client).ok_or(ServerError::Forgotten)?;
+            let key = machine::shared().access.key_of(&app).ok_or(ServerError::Forgotten)?;
+            Some((app, key))
+        }
+        None => None,
+    };
+    let key = paired.as_ref().map_or(&security.key, |(_, key)| key);
     let client_salt: [u8; SALT_LENGTH] = decode_base64(control::string_field(text, "salt"))
         .ok_or(ServerError::Unauthorized)?;
     let proof: [u8; PROOF_LENGTH] = decode_base64(control::string_field(text, "proof"))
         .ok_or(ServerError::Unauthorized)?;
-    if !secure::verify_proof(&security.key, &server_salt, &client_salt, &proof) {
+    if !secure::verify_proof(key, &server_salt, &client_salt, &proof) {
         return Err(ServerError::Unauthorized);
     }
-    Ok(secure::server_ciphers(&security.key, &server_salt, &client_salt))
-}
-
-fn push_base64<const N: usize>(out: &mut String<N>, bytes: &[u8]) {
-    let mut buf = [0u8; 64];
-    if let Ok(len) = base64::engine::general_purpose::STANDARD.encode_slice(bytes, &mut buf) {
-        let _ = out.push_str(core::str::from_utf8(&buf[..len]).unwrap_or(""));
-    }
-}
-
-fn decode_base64<const N: usize>(text: Option<&str>) -> Option<[u8; N]> {
-    let mut buf = [0u8; 48];
-    let len = base64::engine::general_purpose::STANDARD
-        .decode_slice(text?, &mut buf)
-        .ok()?;
-    buf[..len].try_into().ok()
+    let (send, receive) = secure::server_ciphers(key, &server_salt, &client_salt);
+    Ok(Opened::Session(send, receive, paired))
 }
 
 struct Frame {
@@ -778,15 +1062,29 @@ async fn reply_surely(replies: &Replies, text: &str) {
 }
 
 /// Pauses the machine when the controlling client goes quiet (it stays homed,
-/// so the client can resume after a hiccup).
+/// so the client can resume after a hiccup). Passes on what the user said to
+/// its question. Returns when the client's own key is forgotten.
 async fn heartbeat_loop(
     session: &Session,
     remote: &WebRemote,
+    motion: &MotionObserver,
     replies: &Replies,
-) -> core::convert::Infallible {
+) {
     let mut ticker = Ticker::every(Duration::from_millis(HEARTBEAT_CHECK_INTERVAL_MS));
     loop {
         ticker.next().await;
+        if session.controlling.get() && !session.in_control() && !replies.is_full() {
+            info!("Client {} lost control to another one", session.id);
+            session.release_control();
+            // A next time needs a new yes
+            if let Some((app, _)) = &session.paired {
+                machine::shared().access.withdraw(app);
+            }
+            let mut text: Reply = String::new();
+            let by = machine::operator_name(machine::shared().operator());
+            let _ = write!(text, r#"{{"type":"control","state":"taken","by":"{}"}}"#, by);
+            reply(replies, &text);
+        }
         if session.controlling.get()
             && Instant::now() - session.last_message.get() > control::HEARTBEAT_TIMEOUT
         {
@@ -794,9 +1092,39 @@ async fn heartbeat_loop(
             // Reject late commands while the mode acknowledges the pause.
             // Keep the slot reserved until then, even if the socket closes.
             session.controlling.set(false);
-            remote.lost().await;
-            control::release(session.id);
+            if session.operates() {
+                remote.lost().await;
+            }
+            session.release_control();
             reply(replies, r#"{"type":"control","state":"lost"}"#);
+        }
+        if let Some((app, key)) = &session.paired
+            && !machine::shared().access.valid(app, key)
+        {
+            info!("Client {} was forgotten", session.id);
+            return;
+        }
+        let outcome = session.asked.borrow().as_ref().and_then(|(asked, who)| Some((asked.outcome(Instant::now())?, *who)));
+        // Without room for the answer: the next time round
+        if let Some((outcome, who)) = outcome.filter(|_| !replies.is_full()) {
+            session.asked.take();
+            let answer = match outcome {
+                Outcome::Allowed => {
+                    // Who said yes knows who operates now
+                    let who = Who { take: who.take.map(|_| true), ..who };
+                    let answer = match session.take_control(who, remote, motion).await {
+                        Ok(()) => r#"{"type":"auth","ok":true}"#,
+                        Err("moving") => r#"{"type":"auth","ok":false,"reason":"moving"}"#,
+                        Err(_) => r#"{"type":"auth","ok":false,"reason":"busy"}"#,
+                    };
+                    // It has the full time to send its next message
+                    session.last_message.set(Instant::now());
+                    answer
+                }
+                Outcome::Expired => r#"{"type":"auth","ok":false,"reason":"expired"}"#,
+                Outcome::Refused | Outcome::Cancelled => r#"{"type":"auth","ok":false,"reason":"refused"}"#,
+            };
+            reply(replies, answer);
         }
     }
 }
@@ -807,6 +1135,12 @@ const HEARTBEAT_CHECK_INTERVAL_MS: u64 = 250;
 fn reply(replies: &Replies, text: &str) {
     let mut message = Reply::new();
     let _ = message.push_str(text);
+    let _ = replies.try_send(message);
+}
+
+fn reply_error(replies: &Replies, text: &str, code: CommandResult) {
+    let mut message = Reply::new();
+    json::error(text, code, &mut message);
     let _ = replies.try_send(message);
 }
 
@@ -822,27 +1156,38 @@ async fn handle_message(
     session.last_message.set(Instant::now());
 
     let Some(command) = core::str::from_utf8(payload).ok().and_then(control::parse) else {
-        reply(replies, r#"{"type":"error","message":"unknown message"}"#);
+        let code = core::str::from_utf8(payload).map_or(CommandResult::Unsupported, control::refusal);
+        reply_error(replies, "unknown message", code);
         return Ok(());
     };
 
     match command {
         Command::Ping => {}
-        Command::Auth(code) => {
+        // The user's consent instead of the code
+        Command::Auth { code: None, app, ask, take, remote: _ } => {
+            let Some((id, _)) = &session.paired else {
+                reply_error(replies, "unknown message", CommandResult::Invalid);
+                return Ok(());
+            };
+            let who = Who { app, remote: None, take };
+            let answer = consent(session, id, who, ask, random, remote, motion).await;
+            reply_surely(replies, &answer).await;
+        }
+        Command::Auth { code: Some(code), app, take, remote: part_of, .. } => {
             let Some(expected) = control::code() else {
                 reply(replies, r#"{"type":"auth","ok":false,"reason":"disabled"}"#);
                 return Ok(());
             };
             if control::code_matches(&expected, code) {
-                let revoking = !session.controlling.get() && control::controller() == Some(session.id);
-                if !revoking && control::take(session.id) {
-                    session.controlling.set(true);
-                    info!("Client {} controls the machine", session.id);
+                match session.take_control(Who { app, remote: part_of, take }, remote, motion).await {
                     // Waits for room: a dropped "ok" left the client thinking
                     // it had no control while the machine listed it in control
-                    reply_surely(replies, r#"{"type":"auth","ok":true}"#).await;
-                } else {
-                    reply(replies, r#"{"type":"auth","ok":false,"reason":"busy"}"#);
+                    Ok(()) => reply_surely(replies, r#"{"type":"auth","ok":true}"#).await,
+                    Err(reason) => {
+                        let mut text: Reply = String::new();
+                        let _ = write!(text, r#"{{"type":"auth","ok":false,"reason":"{}"}}"#, reason);
+                        reply(replies, &text);
+                    }
                 }
             } else {
                 let failures = session.failures.get() + 1;
@@ -859,27 +1204,47 @@ async fn handle_message(
         // Anyone with the access key can stop the machine, also without
         // control: a second phone, or the viewer before it is unlocked
         Command::Stop => {
-            if !session.controlling.get() {
+            if !session.in_control() {
                 info!("Client {} stopped the machine without control", session.id);
             }
             if let Err(reason) = forward_command(remote, Command::Stop).await {
                 warn!("Stop rejected: {:?}", reason);
-                reply(replies, r#"{"type":"error","message":"command rejected"}"#);
+                reply_error(replies, "command rejected", reason.into());
             }
+        }
+        // It takes its question back
+        Command::Release if session.asked.take().is_some() => {
+            reply_surely(replies, r#"{"type":"control","state":"released"}"#).await;
         }
         // Moves keep coming at up to 20/s from a client that just lost control:
         // answering each filled the reply queue
-        Command::Move(_) if !session.controlling.get() => {}
-        _ if !session.controlling.get() => {
-            reply(replies, r#"{"type":"error","message":"not in control"}"#);
+        Command::Move(_) if !session.may_operate(motion, remote) => {}
+        _ if !session.in_control() => {
+            reply_error(replies, "not in control", CommandResult::NotInControl);
         }
-        // The machine goes on as it is: only going quiet or disconnecting
-        // pauses it
+        // What moves without anyone in control has nobody to stop it when it
+        // goes wrong. An older M5 remote does this around every change, and an
+        // M5 remote goes on operating.
         Command::Release => {
-            session.controlling.set(false);
-            control::release(session.id);
+            let who = session.who.get();
+            if session.operates() && who.remote.is_none() && who.app != App::Other {
+                remote.lost().await;
+            }
+            session.release_control();
+            if let Some((app, _)) = &session.paired {
+                machine::shared().access.withdraw(app);
+            }
             info!("Client {} released control", session.id);
             reply_surely(replies, r#"{"type":"control","state":"released"}"#).await;
+        }
+        // Someone else operates: pausing is fine, changing is not. An older M5
+        // remote is one of those for its own Torque settings.
+        Command::Play(_) | Command::Resume | Command::Set { .. } | Command::Limits(_) | Command::Tuning { .. }
+        | Command::Torque(_) | Command::Tracking(_)
+            if !session.may_operate(motion, remote)
+                && !(session.who.get().is_older_app() && matches!(command, Command::Torque(_) | Command::Tracking(_))) =>
+        {
+            reply_error(replies, "not in control", CommandResult::NotInControl);
         }
         Command::SavePreset { pattern, .. } if pattern >= pattern_list().len() => {
             reply_surely(replies, r#"{"type":"preset","ok":false,"reason":"invalid"}"#).await;
@@ -909,6 +1274,7 @@ async fn handle_message(
                         let _ = remote.send(update).await;
                     }
                 }
+                session.claim();
                 reply_surely(replies, r#"{"type":"limits","ok":true}"#).await
             }
             Err(reason) => {
@@ -922,16 +1288,53 @@ async fn handle_message(
             if ossm::tracking::set_enabled(on) {
                 info!("Torque {}", if on { "on" } else { "off" });
             }
+            if session.may_operate(motion, remote) {
+                session.claim();
+            }
             reply_surely(replies, r#"{"type":"torque","ok":true}"#).await;
         }
         // Applies live: the motion controller reads the settings every update
         Command::Tracking(update) => {
             let response = if ossm::tracking::configure(update.apply(ossm::tracking::settings())) {
+                if session.may_operate(motion, remote) {
+                    session.claim();
+                }
                 r#"{"type":"tracking","ok":true}"#
             } else {
                 r#"{"type":"tracking","ok":false}"#
             };
             reply_surely(replies, response).await;
+        }
+        // The motion controller applies each setting where it is safe
+        Command::Tuning { update, save } => {
+            let response = if ossm::tuning::configure(update.apply(ossm::tuning::settings())) {
+                info!("Tuning: {:?}", ossm::tuning::settings());
+                session.claim();
+                if !save {
+                    r#"{"type":"tuning","ok":true}"#
+                } else if crate::persist::tuning(&ossm::tuning::save(), crate::persist::still(motion, remote)).is_ok() {
+                    r#"{"type":"tuning","ok":true,"saved":true}"#
+                } else {
+                    r#"{"type":"tuning","ok":false,"reason":"store_failed"}"#
+                }
+            } else {
+                r#"{"type":"tuning","ok":false}"#
+            };
+            reply_surely(replies, response).await;
+        }
+        // It moves nothing: also while another one operates
+        Command::Name(name) => {
+            let response = if machine::shared().rename(name) {
+                info!("Now called {}", machine::shared().name());
+                r#"{"type":"name","ok":true}"#
+            } else {
+                r#"{"type":"name","ok":false,"reason":"invalid"}"#
+            };
+            reply_surely(replies, response).await;
+        }
+        // It would lock out the others: only for who has the shared key
+        Command::SetCode(_) if session.paired.is_some() => {
+            reply_error(replies, "not in control", CommandResult::NotInControl);
         }
         Command::SetCode(code) => {
             // Storing the code pauses the motion core briefly
@@ -963,16 +1366,77 @@ async fn handle_message(
             }
         }
         Command::Play(pattern) if pattern >= pattern_list().len() => {
-            reply(replies, r#"{"type":"error","message":"unknown pattern"}"#);
+            reply_error(replies, "unknown pattern", CommandResult::Invalid);
         }
         command => {
-            if let Err(reason) = forward_command(remote, command).await {
-                warn!("Web command rejected: {:?}", reason);
-                reply(replies, r#"{"type":"error","message":"command rejected"}"#);
+            let pauses = command == Command::Pause;
+            let played = if let Command::Play(pattern) = command { Some(pattern) } else { None };
+            match forward_command(remote, command).await {
+                Ok(()) => {
+                    if let Some(pattern) = played {
+                        machine::shared().choose_pattern(pattern);
+                    }
+                    if !pauses {
+                        session.claim();
+                    }
+                }
+                Err(reason) => {
+                    warn!("Web command rejected: {:?}", reason);
+                    reply_error(replies, "command rejected", reason.into());
+                }
             }
         }
     }
     Ok(())
+}
+
+/// A paired app wants control: it has the user's consent, or the question goes
+/// to the remote. [`heartbeat_loop`] passes on the answer; this is the answer
+/// for now.
+async fn consent(
+    session: &Session,
+    id: &AppId,
+    who: Who,
+    ask: bool,
+    random: fn(&mut [u8]),
+    remote: &WebRemote,
+    motion: &MotionObserver,
+) -> Reply {
+    let access = &machine::shared().access;
+    let now = Instant::now();
+    let reason = if control::code().is_none() {
+        "disabled"
+    } else if session.in_control() || access.granted(id) {
+        session.take_control(who, remote, motion).await.err().unwrap_or("")
+    } else if !ask {
+        "consent"
+    } else if session.asked.borrow().is_some() {
+        "asked"
+    } else if who.take.is_none() && control::controller().is_some() {
+        // Asking for what the user can not give would only cost them a press
+        "busy"
+    } else {
+        let mut number = [0; 4];
+        random(&mut number);
+        match access.ask_control(id, access::request_number(number), now) {
+            Ok(asked) => {
+                info!("Client {} asks for control", session.id);
+                session.asked.replace(Some((asked, who)));
+                "asked"
+            }
+            Err(refusal) => refusal.name(),
+        }
+    };
+    let mut text: Reply = String::new();
+    let _ = match reason {
+        "" => text.push_str(r#"{"type":"auth","ok":true}"#).map_err(|_| core::fmt::Error),
+        "asked" => {
+            let seconds = access.shown(now).seconds;
+            write!(text, r#"{{"type":"auth","ok":false,"reason":"asked","seconds":{}}}"#, seconds)
+        }
+        reason => write!(text, r#"{{"type":"auth","ok":false,"reason":"{}"}}"#, reason),
+    };
+    text
 }
 
 async fn preset_reply(replies: &Replies, result: Result<(), &'static str>) {
@@ -1023,7 +1487,38 @@ async fn forward_command(remote: &WebRemote, command: Command<'_>) -> Result<(),
     }
 }
 
-/// Streams motion samples, pattern state and machine status to the client
+fn machine_status(motion: &MotionObserver, remote: &WebRemote) -> MachineStatus {
+    machine::shared().status(remote.status().engine, motion.state().phase)
+}
+
+/// The last `machine` message a client got.
+#[derive(Default)]
+struct Shown {
+    last: Option<MachineStatus>,
+    seq: u32,
+    /// Checks since then
+    ticks: u64,
+}
+
+impl Shown {
+    /// Call every [`STATE_CHECK_INTERVAL_MS`]: whether it is time for the next.
+    fn due(&mut self, status: &MachineStatus) -> bool {
+        self.ticks += 1;
+        self.last.as_ref() != Some(status) || self.ticks >= STATE_RESEND_INTERVAL_MS / STATE_CHECK_INTERVAL_MS
+    }
+
+    /// Writes the next message.
+    fn machine<const N: usize>(&mut self, status: &MachineStatus, session: &Session, out: &mut String<N>) {
+        self.last = Some(*status);
+        self.seq = self.seq.wrapping_add(1);
+        self.ticks = 0;
+        let you = status.operator == Some(session.client());
+        json::machine(status, machine::shared().boot(), self.seq, you, out);
+    }
+}
+
+/// Tells the client what the machine is doing, then streams motion samples,
+/// pattern state and machine status
 #[allow(clippy::too_many_arguments)]
 async fn write_loop(
     writer: &mut TcpWriter<'_>,
@@ -1042,9 +1537,37 @@ async fn write_loop(
     let mut last_state: Option<(EnginePhase, PatternState, bool, ossm::tracking::Settings, ossm::tracking::Status)> = None;
     let mut last_status: Option<json::StatusKey> = None;
     let mut last_limits: Option<ossm::safety::SafetyLimits> = None;
+    let mut last_tuning: Option<(ossm::tuning::Settings, ossm::tuning::Status, Option<ossm::tuning::Saved>)> = None;
     let mut last_presets: Option<u32> = None;
+    let mut last_name = machine::shared().name();
+    let mut shown = Shown::default();
     let mut message: Message = String::new();
     let mut buf = [0u8; MAX_MESSAGE + TAG_LENGTH];
+
+    // What the machine is doing, before anything else, and its settings
+    shown.machine(&machine_status(motion, remote), session, &mut message);
+    send_text(writer, send, &mut buf, &message).await?;
+    let status = remote.status();
+    json::state(status.engine, &status.pattern, &mut message);
+    send_text(writer, send, &mut buf, &message).await?;
+
+    // What the previous run logged last (e.g. one that hung and was restarted
+    // by the watchdog), in parts that fit a message
+    let mut rest = crate::diagnostics::previous_log();
+    let mut part = 0u32;
+    while !rest.is_empty() {
+        let mut take = rest.len().min(BOOT_LOG_PART);
+        while !rest.is_char_boundary(take) {
+            take -= 1;
+        }
+        message.clear();
+        let _ = write!(message, r#"{{"type":"bootlog","part":{},"text":""#, part);
+        json::push_escaped(&mut message, &rest[..take]);
+        let _ = message.push_str(r#""}"#);
+        send_text(writer, send, &mut buf, &message).await?;
+        rest = &rest[take..];
+        part += 1;
+    }
 
     loop {
         // `select4` takes the first ready branch, so the order is the priority.
@@ -1068,6 +1591,11 @@ async fn write_loop(
                 debug!("Telemetry client lagging, skipped {} samples", missed);
             }
             Either4::Second(()) => {
+                let machine = machine_status(motion, remote);
+                if shown.due(&machine) {
+                    shown.machine(&machine, session, &mut message);
+                    send_text(writer, send, &mut buf, &message).await?;
+                }
                 let status = remote.status();
                 // A new Torque phase or setting is sent right away too
                 let current = (status.engine, status.pattern, ossm::tracking::enabled(), ossm::tracking::settings(), ossm::tracking::status());
@@ -1097,6 +1625,18 @@ async fn write_loop(
                     json::limits(&limits, &mut message);
                     send_text(writer, send, &mut buf, &message).await?;
                     last_limits = Some(limits);
+                }
+                let tuning = (ossm::tuning::settings(), ossm::tuning::status(), ossm::tuning::saved());
+                if last_tuning != Some(tuning) {
+                    json::tuning(&tuning.0, &tuning.1, tuning.2.map(|s| s.settings), &mut message);
+                    send_text(writer, send, &mut buf, &message).await?;
+                    last_tuning = Some(tuning);
+                }
+                let name = machine::shared().name();
+                if last_name != name {
+                    json::name(&name, &mut message);
+                    send_text(writer, send, &mut buf, &message).await?;
+                    last_name = name;
                 }
                 let presets = crate::presets::version();
                 if last_presets != Some(presets) {
@@ -1216,7 +1756,225 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::websocket_accept_key;
+    use super::*;
+    use core::task::{Context, Waker};
+    use embassy_time::MockDriver;
+    use modes::machine::{MachineState, operator_name};
+    use modes::{Modes, RemoteId, Scope, SupervisorCell, patterns};
+    use ossm::{MechanicalConfig, MotionChannels, MotionLimits};
+    use pattern_engine::PatternEngine;
+    use core::future::Future;
+    use core::pin::pin;
+    use std::boxed::Box;
+    use std::string::{String as StdString, ToString};
+
+    fn session(id: usize) -> Session {
+        Session::new(id, None)
+    }
+
+    /// Messages of clients against the real supervisor, pattern engine and
+    /// motion controller: who operates, and the codes of errors.
+    #[test]
+    fn who_operates_the_machine() {
+        let _guard = control::ONE_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        let (receiver, motion_observer, motion) = Box::leak(Box::new(MotionChannels::new())).split();
+        let (runner, _, sender) = Box::leak(Box::new(PatternEngine::new())).split();
+        let board = sim_board::SimBoard::new(
+            sim_motor::SimMotor::new(),
+            Box::leak(Box::new(MechanicalConfig::default())),
+        );
+        let mut controller = receiver.into_controller(board, MotionLimits::default(), 0.01);
+        let modes = Modes::new().mode(OssmMode::Patterns, patterns).start_in(OssmMode::Patterns);
+        let (supervisor, remotes) = Box::leak(Box::new(SupervisorCell::new())).init(modes, sender);
+        let remote = remotes.handle(RemoteId::Web, Scope::new().sends::<modes::PatternInput>().switches_modes());
+        control::init(Some(*b"123456"), None);
+
+        let scenario = async {
+            let (one, two) = (session(0), session(1));
+            let replies = Replies::new();
+            // One message; the answer, if any
+            let send = async |session: &Session, text: &str| -> StdString {
+                handle_message(text.as_bytes(), session, &remote, &motion_observer, |_| {}, &replies).await.unwrap();
+                Timer::after_millis(50).await;
+                replies.try_receive().map(|reply| reply.as_str().to_string()).unwrap_or_default()
+            };
+            let operator = || operator_name(machine::shared().operator());
+            let m5 = Client::M5([1; 6]);
+
+            let error = |text: &str, code: &str| std::format!(r#"{{"type":"error","message":"{text}","code":"{code}"}}"#);
+            assert_eq!(send(&two, r#"{"type":"play","pattern":1}"#).await, error("not in control", "not_in_control"));
+            assert_eq!(send(&two, r#"{"type":"explode"}"#).await, error("unknown message", "unsupported"));
+            assert_eq!(send(&two, r#"{"type":"set","speed":"fast"}"#).await, error("unknown message", "invalid"));
+            // Stopping needs no control, and makes nobody the operator
+            assert_eq!(send(&two, r#"{"type":"stop"}"#).await, "");
+            assert_eq!(operator(), "free");
+
+            // In control: the operator while nobody else is
+            machine::shared().claim(m5);
+            let ok = r#"{"type":"auth","ok":true}"#;
+            assert_eq!(send(&one, r#"{"type":"auth","code":"123456","client":"ost"}"#).await, ok);
+            assert_eq!(operator(), "m5");
+            machine::shared().release(m5);
+            assert_eq!(operator(), "ost");
+
+            assert_eq!(send(&one, r#"{"type":"play","pattern":99}"#).await, error("unknown pattern", "invalid"));
+            // An M5 operates: its control is over
+            machine::shared().claim(m5);
+            let _ = embassy_time::with_timeout(Duration::from_secs(1), heartbeat_loop(&one, &remote, &motion_observer, &replies)).await;
+            assert_eq!(replies.try_receive().unwrap().as_str(), r#"{"type":"control","state":"taken","by":"m5"}"#);
+            assert_eq!(control::controller(), None);
+            // This older one gets it back, beside the M5: pausing does not take
+            // over at standstill, a setting does
+            assert_eq!(send(&one, r#"{"type":"auth","code":"123456","client":"ost"}"#).await, ok);
+            send(&one, r#"{"type":"pause"}"#).await;
+            assert_eq!(operator(), "m5");
+            send(&one, r#"{"type":"set","speed":0.2}"#).await;
+            assert_eq!(machine::shared().operator(), Some(Client::Web { id: 0, app: App::Ost }));
+
+            // Playing: reported, and what a remote would start later
+            assert_eq!(send(&one, r#"{"type":"play","pattern":5}"#).await, "");
+            Timer::after_millis(500).await;
+            let status = machine_status(&motion_observer, &remote);
+            assert_eq!((status.state, status.pattern, status.fault), (MachineState::Active, 5, None));
+            send(&two, r#"{"type":"stop"}"#).await;
+            Timer::after_millis(1000).await;
+            let status = machine_status(&motion_observer, &remote);
+            assert_eq!((status.state, status.pattern, status.moving), (MachineState::Ready, 5, false));
+            assert_eq!(operator(), "ost");
+
+            // It says it is something else: still one operator
+            assert_eq!(send(&one, r#"{"type":"auth","code":"123456","client":"viewer"}"#).await, ok);
+            assert_eq!(operator(), "viewer");
+            let released = r#"{"type":"control","state":"released"}"#;
+            assert_eq!(send(&one, r#"{"type":"release"}"#).await, released);
+            assert_eq!(operator(), "free");
+            // An older client does not say what it is
+            assert_eq!(send(&two, r#"{"type":"auth","code":"123456"}"#).await, ok);
+            assert_eq!(operator(), "app");
+
+            // Went quiet: control and the operator are gone
+            let quiet = heartbeat_loop(&two, &remote, &motion_observer, &replies);
+            let _ = embassy_time::with_timeout(Duration::from_secs(3), quiet).await;
+            assert_eq!(replies.try_receive().unwrap().as_str(), r#"{"type":"control","state":"lost"}"#);
+            assert_eq!((operator(), control::controller()), ("free", None));
+            assert_eq!(send(&two, r#"{"type":"torque","on":true}"#).await, error("not in control", "not_in_control"));
+
+            // ---- Clients that know about taking over ----
+            let ost = |take: bool| std::format!(r#"{{"type":"auth","code":"123456","client":"ost","take":{take}}}"#);
+            let viewer = |take: bool| std::format!(r#"{{"type":"auth","code":"123456","client":"viewer","take":{take}}}"#);
+            let busy = r#"{"type":"auth","ok":false,"reason":"busy"}"#;
+            let not_in_control = error("not in control", "not_in_control");
+            let engine = || remote.status().engine;
+            // Connecting takes nothing from the M5, also at standstill
+            machine::shared().claim(m5);
+            assert_eq!(send(&one, &ost(false)).await, busy);
+            assert_eq!((operator(), control::controller()), ("m5", None));
+            // The M5 moves it; taking over pauses that first
+            remote.send(PatternUpdate::Speed(0.3)).await.unwrap();
+            remote.send(PatternUpdate::Depth(0.8)).await.unwrap();
+            remote.send(PatternUpdate::Stroke(0.7)).await.unwrap();
+            remote.send(PatternEvent::Play(0)).await.unwrap();
+            Timer::after_millis(1500).await;
+            assert_eq!(engine(), EnginePhase::Playing(0));
+            assert_eq!(send(&one, &ost(false)).await, busy);
+            assert_eq!(engine(), EnginePhase::Playing(0));
+            assert_eq!(send(&one, &ost(true)).await, ok);
+            let status = machine_status(&motion_observer, &remote);
+            assert_eq!((status.state, status.moving, operator()), (MachineState::Paused, false, "ost"));
+            assert_eq!(send(&one, r#"{"type":"play","pattern":0}"#).await, "");
+            Timer::after_millis(300).await;
+            assert_eq!(engine(), EnginePhase::Playing(0));
+
+            // From another app, which hears it and can do nothing any more
+            assert_eq!(send(&two, &viewer(false)).await, busy);
+            assert_eq!(send(&two, &viewer(true)).await, ok);
+            assert_eq!((engine(), operator()), (EnginePhase::Paused(0), "viewer"));
+            assert_eq!(send(&one, r#"{"type":"play","pattern":0}"#).await, not_in_control);
+            assert_eq!(send(&one, r#"{"type":"set","speed":1}"#).await, not_in_control);
+            let _ = embassy_time::with_timeout(Duration::from_secs(1), heartbeat_loop(&one, &remote, &motion_observer, &replies)).await;
+            assert_eq!(replies.try_receive().unwrap().as_str(), r#"{"type":"control","state":"taken","by":"viewer"}"#);
+            assert_eq!((control::controller(), operator()), (Some(1), "viewer"));
+
+            // The connection of an M5 remote is that remote: its Torque
+            // settings while it operates, and it goes on afterwards
+            assert_eq!(send(&two, r#"{"type":"release"}"#).await, released);
+            machine::shared().claim(m5);
+            remote.send(PatternEvent::Play(0)).await.unwrap();
+            Timer::after_millis(300).await;
+            let part = r#"{"type":"auth","code":"123456","client":"m5","remote":"010101010101","take":false}"#;
+            assert_eq!(send(&one, part).await, ok);
+            assert_eq!(operator(), "m5");
+            assert_eq!(send(&one, r#"{"type":"tracking","output":80}"#).await, r#"{"type":"tracking","ok":true}"#);
+            assert_eq!(send(&one, r#"{"type":"release"}"#).await, released);
+            assert_eq!((engine(), operator(), control::controller()), (EnginePhase::Playing(0), "m5", None));
+            // That of another remote is not
+            assert_eq!(send(&one, &part.replace("0101010101", "0202020202")).await, busy);
+            // An older remote says nothing about itself: only Torque, and it
+            // does not become the operator
+            assert_eq!(send(&one, r#"{"type":"auth","code":"123456"}"#).await, ok);
+            assert_eq!(send(&one, r#"{"type":"tracking","output":90}"#).await, r#"{"type":"tracking","ok":true}"#);
+            assert_eq!(send(&one, r#"{"type":"play","pattern":3}"#).await, not_in_control);
+            assert_eq!(send(&one, r#"{"type":"release"}"#).await, released);
+            assert_eq!((engine(), operator()), (EnginePhase::Playing(0), "m5"));
+
+            // What it moved itself does not go on without anyone
+            assert_eq!(send(&one, &viewer(true)).await, ok);
+            send(&one, r#"{"type":"play","pattern":0}"#).await;
+            Timer::after_millis(300).await;
+            assert_eq!(engine(), EnginePhase::Playing(0));
+            assert_eq!(send(&one, r#"{"type":"release"}"#).await, released);
+            Timer::after_millis(300).await;
+            assert_eq!((engine(), operator()), (EnginePhase::Paused(0), "free"));
+        };
+        let mut motor = pin!(async {
+            let mut tick = Ticker::every(Duration::from_millis(10));
+            loop {
+                controller.update().await.unwrap();
+                tick.next().await;
+            }
+        });
+        let mut run = pin!(supervisor.run(motion, runner));
+        let mut scenario = pin!(scenario);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..10_000 {
+            assert!(motor.as_mut().poll(&mut cx).is_pending());
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            if scenario.as_mut().poll(&mut cx).is_ready() {
+                return;
+            }
+            MockDriver::get().advance(Duration::from_millis(5));
+        }
+        panic!("scenario stalled at {:?}", remote.status());
+    }
+
+    #[test]
+    fn machine_messages_on_change_and_every_second() {
+        let session = session(3);
+        session.who.set(Who { app: App::Viewer, ..Who::UNKNOWN });
+        let ready = MachineStatus {
+            state: MachineState::Ready,
+            moving: false,
+            homed: false,
+            fault: None,
+            operator: Some(Client::Web { id: 2, app: App::Viewer }),
+            pattern: 0,
+        };
+        let mut shown = Shown::default();
+        let mut out: Message = String::new();
+        shown.machine(&ready, &session, &mut out);
+        // Another viewer operates, not this one
+        assert!(out.contains(r#""seq":1,"#) && out.contains(r#""operator":"viewer","you":false"#), "{out}");
+        for _ in 0..9 {
+            assert!(!shown.due(&ready));
+        }
+        assert!(shown.due(&ready), "a second later");
+        shown.machine(&ready, &session, &mut out);
+        assert!(out.contains(r#""seq":2,"#), "{out}");
+        let mine = MachineStatus { operator: Some(session.client()), ..ready };
+        assert!(shown.due(&mine), "at once");
+        shown.machine(&mine, &session, &mut out);
+        assert!(out.contains(r#""seq":3,"#) && out.contains(r#""you":true"#), "{out}");
+    }
 
     #[test]
     fn accept_key_matches_rfc6455_example() {

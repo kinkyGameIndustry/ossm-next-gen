@@ -2,26 +2,23 @@
 //! control code and the safety limits (`websocket` feature).
 //!
 //! Records in the last sector of the `nvs` partition. Nothing else uses
-//! that partition in this firmware.
+//! that partition in this firmware. The sector before it holds a copy, for when
+//! the power goes during a write (see `ble_remote::sector`).
 
-use ble_remote::provisioning::{MAX_PASSWORD_LENGTH, MAX_SSID_LENGTH, WifiMode};
+use alloc::vec::Vec;
+
+use ble_remote::sector::{self, Repair, SEAL_OFFSET, Sector};
+use ble_remote::wifi_record::{self, WifiChoice};
 use crc::{CRC_32_ISO_HDLC, Crc};
 use embedded_storage::{ReadStorage, Storage};
 use esp_bootloader_esp_idf::partitions::{
     DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
 };
-use heapless::String;
 use log::{error, info, warn};
+use ossm::access::{AppName, MAX_APPS, NAME_SIZE, PairedApp};
 
 const SECTOR_SIZE: u32 = 4096;
-const MAGIC: [u8; 4] = *b"OSWF";
 const VERSION: u8 = 1;
-const MODE_DIRECT: u8 = 0;
-const MODE_HOME: u8 = 1;
-
-// magic, version, mode, ssid length, password length, ssid, password, crc
-const CRC_OFFSET: usize = 8 + MAX_SSID_LENGTH + MAX_PASSWORD_LENGTH;
-const RECORD_SIZE: usize = CRC_OFFSET + 4;
 
 const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
@@ -44,6 +41,15 @@ const LIMITS_RECORD_OFFSET: u32 = 1536;
 const LIMITS_CRC_OFFSET: usize = 5 + 16;
 const LIMITS_RECORD_SIZE: usize = LIMITS_CRC_OFFSET + 4;
 
+/// The machine's own name: magic, version, name filled up with zeros, crc.
+/// Erased when it has none
+const NAME_MAGIC: [u8; 4] = *b"OSNM";
+const NAME_RECORD_OFFSET: u32 = 1792;
+const NAME_CRC_OFFSET: usize = 5 + NAME_SIZE;
+const NAME_RECORD_SIZE: usize = NAME_CRC_OFFSET + 4;
+const _: () = assert!(LIMITS_RECORD_OFFSET as usize + LIMITS_RECORD_SIZE <= NAME_RECORD_OFFSET as usize);
+const _: () = assert!(NAME_RECORD_OFFSET as usize + NAME_RECORD_SIZE <= SNAPSHOT_OFFSET as usize);
+
 /// Presets and the last settings: magic, version, slot, 32 bytes (see
 /// `web_telemetry::presets::Snapshot`), crc. One record per slot, the last
 /// settings in slot `SLOTS`.
@@ -56,9 +62,38 @@ const SNAPSHOT_RECORD_SIZE: usize = SNAPSHOT_CRC_OFFSET + 4;
 const _: () = assert!(SNAPSHOT_RECORD_SIZE as u32 <= SNAPSHOT_STRIDE);
 const _: () = assert!(SNAPSHOT_OFFSET + SNAPSHOT_STRIDE * (web_telemetry::presets::SLOTS as u32 + 1) <= SECTOR_SIZE);
 
+/// The motor tuning: magic, version, data (see `ossm::tuning::Saved`), crc
+const TUNING_MAGIC: [u8; 4] = *b"OSTU";
+const TUNING_RECORD_OFFSET: u32 = 2560;
+const TUNING_CRC_OFFSET: usize = 5 + ossm::tuning::Saved::BYTES;
+const TUNING_RECORD_SIZE: usize = TUNING_CRC_OFFSET + 4;
+
+/// The apps with a key of their own: magic, version, how many, room for all
+/// of them, crc
+const APPS_MAGIC: [u8; 4] = *b"OSAP";
+const APPS_RECORD_OFFSET: u32 = 3072;
+const APPS_DATA: usize = 6;
+const APPS_CRC_OFFSET: usize = APPS_DATA + PairedApp::BYTES * MAX_APPS;
+const APPS_RECORD_SIZE: usize = APPS_CRC_OFFSET + 4;
+const _: () = assert!(TUNING_RECORD_OFFSET as usize + TUNING_RECORD_SIZE <= APPS_RECORD_OFFSET as usize);
+const _: () = assert!(APPS_RECORD_OFFSET as usize + APPS_RECORD_SIZE <= SEAL_OFFSET);
+const _: () = assert!(wifi_record::RECORD_SIZE as u32 <= KEY_RECORD_OFFSET);
+const _: () = assert!(SNAPSHOT_OFFSET + SNAPSHOT_STRIDE * (web_telemetry::presets::SLOTS as u32 + 1) <= TUNING_RECORD_OFFSET);
+
 #[derive(Clone, Copy)]
 pub struct WifiStore {
     offset: u32,
+    /// `None` when the partition has only one sector
+    copy_offset: Option<u32>,
+}
+
+/// On the heap, and `None` when there is no room: 4 KB is much for the stack.
+fn read_sector(offset: u32) -> Option<alloc::boxed::Box<Sector>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(SECTOR_SIZE as usize).ok()?;
+    data.resize(SECTOR_SIZE as usize, 0u8);
+    crate::flash::with(|flash| flash.read(offset, &mut data))?.ok()?;
+    data.into_boxed_slice().try_into().ok()
 }
 
 impl WifiStore {
@@ -88,14 +123,62 @@ impl WifiStore {
 
         Some(Self {
             offset: nvs_offset + nvs_len - SECTOR_SIZE,
+            copy_offset: (nvs_len >= 2 * SECTOR_SIZE).then(|| nvs_offset + nvs_len - 2 * SECTOR_SIZE),
         })
     }
 
     /// The stored settings, if any. Same restriction as [`new`](Self::new).
-    pub fn load(&mut self) -> Option<WifiMode> {
-        let mut record = [0u8; RECORD_SIZE];
+    pub fn load(&mut self) -> Option<WifiChoice> {
+        let mut record = [0u8; wifi_record::RECORD_SIZE];
         crate::flash::with(|flash| flash.read(self.offset, &mut record))?.ok()?;
-        decode(&record)
+        wifi_record::decode(&record)
+    }
+
+    /// Puts the settings back when the power went during the last write, and
+    /// keeps the copy up to date. Writes only when something changed since the
+    /// last start. Same restriction as [`new`](Self::new).
+    pub fn repair(&mut self) {
+        let Some(copy_offset) = self.copy_offset else { return };
+        let (Some(mut settings), Some(copy)) = (read_sector(self.offset), read_sector(copy_offset)) else {
+            warn!("Could not check the stored settings");
+            return;
+        };
+        let write = |offset: u32, data: &Sector| {
+            if !matches!(crate::flash::with(|flash| flash.write(offset, data)), Some(Ok(()))) {
+                warn!("Could not write the stored settings or their copy");
+            }
+        };
+        match sector::check(&settings, &copy) {
+            Repair::None => {}
+            Repair::Copy => write(copy_offset, &settings),
+            Repair::Restore => {
+                warn!("The power went while settings were stored: going back to those of the last start");
+                write(self.offset, &copy);
+            }
+            Repair::Seal => {
+                sector::seal(&mut settings);
+                // The copy first: then one of the two is whole at any moment
+                write(copy_offset, &settings);
+                write(self.offset, &settings);
+            }
+        }
+    }
+
+    /// Writes a record, and the whole sector with it. Same restriction as
+    /// [`save`](Self::save).
+    fn write(&self, offset: u32, record: &[u8]) -> bool {
+        let start = (offset - self.offset) as usize;
+        let Some(mut settings) = read_sector(self.offset) else { return false };
+        settings[start..start + record.len()].copy_from_slice(record);
+        sector::seal(&mut settings);
+        match crate::flash::with(|flash| flash.write(self.offset, settings.as_slice())) {
+            Some(Ok(())) => true,
+            Some(Err(err)) => {
+                warn!("Could not write the settings: {:?}", err);
+                false
+            }
+            None => false,
+        }
     }
 
     /// The stored WebSocket access key, if any. Same restriction as [`new`](Self::new).
@@ -168,17 +251,44 @@ impl WifiStore {
         let crc = CRC.checksum(&record[..LIMITS_CRC_OFFSET]);
         record[LIMITS_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
         let offset = self.offset + LIMITS_RECORD_OFFSET;
-        match crate::flash::with(|flash| flash.write(offset, &record)) {
-            Some(Ok(())) => {
-                info!("Stored the safety limits");
-                true
-            }
-            Some(Err(err)) => {
-                warn!("Could not store the safety limits: {:?}", err);
-                false
-            }
-            None => false,
+        let stored = self.write(offset, &record);
+        if stored {
+            info!("Stored the safety limits");
         }
+        stored
+    }
+
+    /// The name the user gave the machine, if any. Same restriction as [`new`](Self::new).
+    pub fn load_name(&mut self) -> Option<AppName> {
+        let mut record = [0u8; NAME_RECORD_SIZE];
+        crate::flash::with(|flash| flash.read(self.offset + NAME_RECORD_OFFSET, &mut record))?.ok()?;
+        if record[..4] != NAME_MAGIC || record[4] != VERSION {
+            return None;
+        }
+        if record[NAME_CRC_OFFSET..] != CRC.checksum(&record[..NAME_CRC_OFFSET]).to_le_bytes() {
+            warn!("The stored name is corrupt");
+            return None;
+        }
+        let name = &record[5..NAME_CRC_OFFSET];
+        let end = name.iter().position(|byte| *byte == 0).unwrap_or(NAME_SIZE);
+        AppName::new(core::str::from_utf8(&name[..end]).ok()?)
+    }
+
+    /// Store the name, or erase it (`None`). Same restriction as [`save`](Self::save).
+    pub fn save_name(&mut self, name: Option<AppName>) -> bool {
+        let mut record = [0xFFu8; NAME_RECORD_SIZE];
+        if let Some(name) = name {
+            record[..4].copy_from_slice(&NAME_MAGIC);
+            record[4] = VERSION;
+            record[5..NAME_CRC_OFFSET].copy_from_slice(name.bytes());
+            let crc = CRC.checksum(&record[..NAME_CRC_OFFSET]);
+            record[NAME_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+        }
+        let stored = self.write(self.offset + NAME_RECORD_OFFSET, &record);
+        if stored {
+            info!("Stored the name");
+        }
+        stored
     }
 
     /// The stored preset `slot`, or the last settings (`slot` = `SLOTS`).
@@ -211,14 +321,71 @@ impl WifiStore {
             record[SNAPSHOT_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
         }
         let offset = self.offset + SNAPSHOT_OFFSET + SNAPSHOT_STRIDE * slot as u32;
-        match crate::flash::with(|flash| flash.write(offset, &record)) {
-            Some(Ok(())) => true,
-            Some(Err(err)) => {
-                warn!("Could not store preset {}: {:?}", slot, err);
-                false
-            }
-            None => false,
+        self.write(offset, &record)
+    }
+
+    /// The stored motor tuning, if any and valid. Same restriction as [`new`](Self::new).
+    pub fn load_tuning(&mut self) -> Option<ossm::tuning::Saved> {
+        let mut record = [0u8; TUNING_RECORD_SIZE];
+        crate::flash::with(|flash| flash.read(self.offset + TUNING_RECORD_OFFSET, &mut record))?.ok()?;
+        if record[..4] != TUNING_MAGIC || record[4] != VERSION {
+            return None;
         }
+        let crc = u32::from_le_bytes(record[TUNING_CRC_OFFSET..].try_into().ok()?);
+        if crc != CRC.checksum(&record[..TUNING_CRC_OFFSET]) {
+            warn!("Stored motor tuning is corrupt");
+            return None;
+        }
+        ossm::tuning::Saved::from_bytes(record[5..TUNING_CRC_OFFSET].try_into().ok()?)
+    }
+
+    /// Store the motor tuning. Same restriction as [`save`](Self::save).
+    pub fn save_tuning(&mut self, saved: &ossm::tuning::Saved) -> bool {
+        let mut record = [0u8; TUNING_RECORD_SIZE];
+        record[..4].copy_from_slice(&TUNING_MAGIC);
+        record[4] = VERSION;
+        record[5..TUNING_CRC_OFFSET].copy_from_slice(&saved.to_bytes());
+        let crc = CRC.checksum(&record[..TUNING_CRC_OFFSET]);
+        record[TUNING_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+        let offset = self.offset + TUNING_RECORD_OFFSET;
+        let stored = self.write(offset, &record);
+        if stored {
+            info!("Stored the motor tuning");
+        }
+        stored
+    }
+
+    /// The stored apps, none when there are none. Same restriction as [`new`](Self::new).
+    pub fn load_apps(&mut self) -> heapless::Vec<PairedApp, MAX_APPS> {
+        let none = heapless::Vec::new();
+        let mut record = [0u8; APPS_RECORD_SIZE];
+        let read = crate::flash::with(|flash| flash.read(self.offset + APPS_RECORD_OFFSET, &mut record));
+        if !matches!(read, Some(Ok(()))) || record[..4] != APPS_MAGIC || record[4] != VERSION {
+            return none;
+        }
+        if record[APPS_CRC_OFFSET..] != CRC.checksum(&record[..APPS_CRC_OFFSET]).to_le_bytes() {
+            warn!("Stored apps are corrupt: they have to pair again");
+            return none;
+        }
+        record[APPS_DATA..APPS_CRC_OFFSET]
+            .chunks_exact(PairedApp::BYTES)
+            .take(usize::from(record[5]))
+            .filter_map(|bytes| PairedApp::from_bytes(bytes.try_into().ok()?))
+            .collect()
+    }
+
+    /// Store the apps, all of them. Same restriction as [`save`](Self::save).
+    pub fn save_apps(&mut self, apps: &[PairedApp]) -> bool {
+        let mut record = [0u8; APPS_RECORD_SIZE];
+        record[..4].copy_from_slice(&APPS_MAGIC);
+        record[4] = VERSION;
+        record[5] = apps.len().min(MAX_APPS) as u8;
+        for (app, bytes) in apps.iter().zip(record[APPS_DATA..APPS_CRC_OFFSET].chunks_exact_mut(PairedApp::BYTES)) {
+            bytes.copy_from_slice(&app.to_bytes());
+        }
+        let crc = CRC.checksum(&record[..APPS_CRC_OFFSET]);
+        record[APPS_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+        self.write(self.offset + APPS_RECORD_OFFSET, &record)
     }
 
     /// Store the control code. Same restriction as [`save`](Self::save).
@@ -230,17 +397,11 @@ impl WifiStore {
         let crc = CRC.checksum(&record[..CODE_CRC_OFFSET]);
         record[CODE_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
         let offset = self.offset + CODE_RECORD_OFFSET;
-        match crate::flash::with(|flash| flash.write(offset, &record)) {
-            Some(Ok(())) => {
-                info!("Stored the control code");
-                true
-            }
-            Some(Err(err)) => {
-                warn!("Could not store the control code: {:?}", err);
-                false
-            }
-            None => false,
+        let stored = self.write(offset, &record);
+        if stored {
+            info!("Stored the control code");
         }
+        stored
     }
 
     /// Store the WebSocket access key. Same restriction as [`save`](Self::save).
@@ -252,90 +413,22 @@ impl WifiStore {
         let crc = CRC.checksum(&record[..KEY_CRC_OFFSET]);
         record[KEY_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
         let offset = self.offset + KEY_RECORD_OFFSET;
-        match crate::flash::with(|flash| flash.write(offset, &record)) {
-            Some(Ok(())) => {
-                info!("Stored the access key");
-                true
-            }
-            Some(Err(err)) => {
-                warn!("Could not store the access key: {:?}", err);
-                false
-            }
-            None => false,
+        let stored = self.write(offset, &record);
+        if stored {
+            info!("Stored the access key");
         }
+        stored
     }
 
-    /// Store `mode`.
+    /// Store the WiFi choice.
     ///
     /// Stops the motion core for the duration of the write (tens of ms), so
     /// only call this while the machine is not moving.
-    pub fn save(&mut self, mode: &WifiMode) -> bool {
-        let record = encode(mode);
-        // In a critical section, see `flash::with`
-        match crate::flash::with(|flash| flash.write(self.offset, &record)) {
-            Some(Ok(())) => {
-                info!("Stored WiFi settings");
-                true
-            }
-            Some(Err(err)) => {
-                warn!("Could not store WiFi settings: {:?}", err);
-                false
-            }
-            None => false,
+    pub fn save(&mut self, choice: &WifiChoice) -> bool {
+        let stored = self.write(self.offset, &wifi_record::encode(choice));
+        if stored {
+            info!("Stored WiFi settings");
         }
+        stored
     }
-}
-
-fn encode(mode: &WifiMode) -> [u8; RECORD_SIZE] {
-    let mut record = [0u8; RECORD_SIZE];
-    record[..4].copy_from_slice(&MAGIC);
-    record[4] = VERSION;
-    match mode {
-        WifiMode::Direct => record[5] = MODE_DIRECT,
-        WifiMode::Home { ssid, password } => {
-            record[5] = MODE_HOME;
-            record[6] = ssid.len() as u8;
-            record[7] = password.len() as u8;
-            record[8..8 + ssid.len()].copy_from_slice(ssid.as_bytes());
-            let password_start = 8 + MAX_SSID_LENGTH;
-            record[password_start..password_start + password.len()]
-                .copy_from_slice(password.as_bytes());
-        }
-    }
-    let crc = CRC.checksum(&record[..CRC_OFFSET]);
-    record[CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
-    record
-}
-
-fn decode(record: &[u8; RECORD_SIZE]) -> Option<WifiMode> {
-    if record[..4] != MAGIC || record[4] != VERSION {
-        return None;
-    }
-    let crc = u32::from_le_bytes(record[CRC_OFFSET..].try_into().ok()?);
-    if crc != CRC.checksum(&record[..CRC_OFFSET]) {
-        warn!("Stored WiFi settings are corrupt");
-        return None;
-    }
-    match record[5] {
-        MODE_DIRECT => Some(WifiMode::Direct),
-        MODE_HOME => {
-            let ssid_len = record[6] as usize;
-            let password_len = record[7] as usize;
-            if ssid_len == 0 || ssid_len > MAX_SSID_LENGTH || password_len > MAX_PASSWORD_LENGTH {
-                return None;
-            }
-            let password_start = 8 + MAX_SSID_LENGTH;
-            Some(WifiMode::Home {
-                ssid: to_string(&record[8..8 + ssid_len])?,
-                password: to_string(&record[password_start..password_start + password_len])?,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn to_string<const N: usize>(bytes: &[u8]) -> Option<String<N>> {
-    let mut out = String::new();
-    out.push_str(core::str::from_utf8(bytes).ok()?).ok()?;
-    Some(out)
 }

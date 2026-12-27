@@ -95,6 +95,8 @@ pub struct Motor57AIM<I, D> {
     pub(crate) interface: I,
     pub(crate) config: Motor57AIMConfig,
     pub(crate) delay: D,
+    /// The position in the drive's answer to the last position command.
+    pub(crate) reply: Option<i32>,
 }
 
 impl<I, D> Motor57AIM<I, D> {
@@ -103,6 +105,7 @@ impl<I, D> Motor57AIM<I, D> {
             interface,
             config,
             delay,
+            reply: None,
         }
     }
 }

@@ -1,4 +1,5 @@
 use embedded_hal_async::delay::DelayNs;
+use ossm::tuning::{self, Gain, Gains};
 use ossm::{Motor, Rs485Motor, SelfHoming, UartReconfigure, fault::Fault};
 
 use crate::{
@@ -23,7 +24,9 @@ const HOME_POLL_INTERVAL_MS: u32 = 50;
 const POST_HOME_SETTLE_MS: u32 = 20;
 const POST_ENABLE_SETTLE_MS: u32 = 800;
 const OPERATING_SPEED_RPM: u16 = 3000;
-const OPERATING_ACCELERATION: u16 = 50000;
+/// The drive's acceleration curve while homing. Normal tracking uses
+/// [`tuning::Settings::ramp`], by default the same.
+const HOME_ACCELERATION: u16 = 50000;
 const OPERATING_MAX_OUTPUT: u16 = 600;
 /// Finding the far end: how often the position is read, how many reads
 /// without progress mean the motor stopped against the end, what counts as
@@ -32,6 +35,20 @@ const FAR_END_POLL_INTERVAL_MS: u32 = 50;
 const FAR_END_STILL_POLLS: u32 = 6;
 const FAR_END_PROGRESS_STEPS: i32 = 15;
 const FAR_END_TIMEOUT_MS: u32 = 20_000;
+
+/// The position in the answer to a position command (low word first), or
+/// `None` when it arrived damaged.
+fn reply_position(device_addr: u8, reply: &[u8; 8]) -> Option<i32> {
+    let mut crc = 0xFFFF_u16;
+    for byte in &reply[..6] {
+        crc ^= u16::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xA001 } else { crc >> 1 };
+        }
+    }
+    (reply[..2] == [device_addr, SET_ABSOLUTE_POSITION_FUNC] && reply[6..] == crc.to_le_bytes())
+        .then(|| i32::from_be_bytes([reply[4], reply[5], reply[2], reply[3]]))
+}
 
 impl<T: ModbusTransport, D> Motor57AIM<Modbus<T>, D> {
     async fn write_register(&mut self, reg: RwRegister, value: u16) -> Result<(), T::Error> {
@@ -73,6 +90,13 @@ impl<T: ModbusTransport, D> Motor57AIM<Modbus<T>, D> {
         self.write_register(RwRegister::ModbusEnable, 0).await
     }
 
+    /// End the built-in homing: the drive only listens to the output switch
+    /// while Modbus control is on, which homing may have reset.
+    async fn end_homing(&mut self) -> Result<(), T::Error> {
+        self.write_register(RwRegister::ModbusEnable, 1).await?;
+        self.release_driver().await
+    }
+
     /// Switch the driver output off (no force on the motor), but keep Modbus
     /// control on. The motor keeps counting its position, and the Modbus
     /// enable register shows it did not restart (it is 0 after power-up).
@@ -98,10 +122,12 @@ impl<T: ModbusTransport, D> Motor57AIM<Modbus<T>, D> {
         request[1] = SET_ABSOLUTE_POSITION_FUNC;
         request[2..6].copy_from_slice(&steps.to_be_bytes());
         let mut response = [0u8; 8];
+        self.reply = None;
         self.interface
             .transport
             .raw_transaction(&request, &mut response)
             .await?;
+        self.reply = reply_position(self.interface.device_addr, &response);
         Ok(())
     }
 
@@ -149,7 +175,7 @@ impl<T: ModbusTransport, D> Motor57AIM<Modbus<T>, D> {
     /// minimal lag.
     pub async fn configure_max_tracking(&mut self) -> Result<(), T::Error> {
         self.set_speed(OPERATING_SPEED_RPM).await?;
-        self.set_acceleration(OPERATING_ACCELERATION).await?;
+        self.set_acceleration(tuning::settings().ramp()).await?;
         self.set_max_output(OPERATING_MAX_OUTPUT).await
     }
 
@@ -292,6 +318,10 @@ impl<T: ModbusTransport, D: DelayNs> Rs485Motor for Motor57AIM<Modbus<T>, D> {
         Ok(((regs[1] as i32) << 16) | regs[0] as i32)
     }
 
+    fn take_position_reply(&mut self) -> Option<i32> {
+        self.reply.take()
+    }
+
     async fn read_current_amps(&mut self) -> Result<f32, Self::Error> {
         Motor57AIM::read_current_amps(self).await
     }
@@ -312,9 +342,30 @@ impl<T: ModbusTransport, D: DelayNs> Rs485Motor for Motor57AIM<Modbus<T>, D> {
             self.set_speed(rpm).await?;
             self.set_acceleration(ramp).await
         } else {
-            self.set_acceleration(OPERATING_ACCELERATION).await?;
+            self.set_acceleration(tuning::settings().ramp()).await?;
             self.set_speed(OPERATING_SPEED_RPM).await
         }
+    }
+
+    async fn read_gains(&mut self) -> Result<Option<Gains>, Self::Error> {
+        Ok(Some(Gains {
+            speed_p: self.read_register(RwRegister::SpeedRingProportionalCoefficient as u16).await?,
+            speed_i: self.read_register(RwRegister::SpeedLoopIntegrationTime as u16).await?,
+            position_p: self.read_register(RwRegister::PositionRingProportionalCoefficient as u16).await?,
+        }))
+    }
+
+    async fn write_gain(&mut self, gain: Gain, value: u16) -> Result<(), Self::Error> {
+        let register = match gain {
+            Gain::SpeedP => RwRegister::SpeedRingProportionalCoefficient,
+            Gain::SpeedI => RwRegister::SpeedLoopIntegrationTime,
+            Gain::PositionP => RwRegister::PositionRingProportionalCoefficient,
+        };
+        self.write_register(register, value).await
+    }
+
+    async fn set_ramp(&mut self, ramp: u16) -> Result<(), Self::Error> {
+        self.set_acceleration(ramp).await
     }
 
     async fn set_dir_polarity(&mut self, reverse: bool) -> Result<(), Self::Error> {
@@ -324,10 +375,16 @@ impl<T: ModbusTransport, D: DelayNs> Rs485Motor for Motor57AIM<Modbus<T>, D> {
 
 impl<T: ModbusTransport, D: DelayNs> SelfHoming for Motor57AIM<Modbus<T>, D> {
     async fn home(&mut self) -> Result<(), Self::Error> {
+        // Feedforward switches the drive's own curve off, and homing counts
+        // on that curve to move slowly
+        self.set_acceleration(HOME_ACCELERATION).await?;
         self.trigger_homing().await?;
 
         loop {
             self.delay.delay_ms(HOME_POLL_INTERVAL_MS).await;
+            if ossm::homing::stop_requested() {
+                return self.end_homing().await;
+            }
             let remaining = self.read_remaining_steps().await?;
             if remaining.abs() < HOME_STEP_THRESHOLD {
                 break;
@@ -349,6 +406,7 @@ impl<T: ModbusTransport, D: DelayNs> SelfHoming for Motor57AIM<Modbus<T>, D> {
         return_to_steps: i32,
     ) -> Result<Option<i32>, Self::Error> {
         // As slow and gentle as the built-in homing at the near end
+        self.set_acceleration(HOME_ACCELERATION).await?;
         self.set_speed(HOME_SPEED_RPM).await?;
         self.set_max_output(HOME_MAX_OUTPUT).await?;
         self.set_absolute_position(target_steps).await?;
@@ -360,6 +418,9 @@ impl<T: ModbusTransport, D: DelayNs> SelfHoming for Motor57AIM<Modbus<T>, D> {
         while elapsed < FAR_END_TIMEOUT_MS {
             self.delay.delay_ms(FAR_END_POLL_INTERVAL_MS).await;
             elapsed += FAR_END_POLL_INTERVAL_MS;
+            if ossm::homing::stop_requested() {
+                return Ok(None);
+            }
             let position = self.read_absolute_position().await?;
             if (target_steps - position).abs() < HOME_STEP_THRESHOLD {
                 log::warn!("No far end found before the search limit");
@@ -392,6 +453,9 @@ impl<T: ModbusTransport, D: DelayNs> SelfHoming for Motor57AIM<Modbus<T>, D> {
         while elapsed < FAR_END_TIMEOUT_MS {
             self.delay.delay_ms(FAR_END_POLL_INTERVAL_MS).await;
             elapsed += FAR_END_POLL_INTERVAL_MS;
+            if ossm::homing::stop_requested() {
+                return Ok(None);
+            }
             let position = self.read_absolute_position().await?;
             if (return_to_steps - position).abs() < HOME_STEP_THRESHOLD {
                 break;
@@ -400,5 +464,21 @@ impl<T: ModbusTransport, D: DelayNs> SelfHoming for Motor57AIM<Modbus<T>, D> {
 
         self.configure_max_tracking().await?;
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reply_position;
+
+    #[test]
+    fn reads_the_position_in_the_answer() {
+        // The example of the manual: 10000 steps
+        let reply = [0x01, 0x7b, 0x27, 0x10, 0x00, 0x00, 0xee, 0xb1];
+        assert_eq!(reply_position(1, &reply), Some(10_000));
+        let mut damaged = reply;
+        damaged[3] ^= 1;
+        assert_eq!(reply_position(1, &damaged), None);
+        assert_eq!(reply_position(2, &reply), None);
     }
 }

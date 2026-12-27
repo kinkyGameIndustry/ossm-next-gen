@@ -300,7 +300,6 @@ where
             .extend_from_slice(&crc)
             .map_err(|_| TransportError::Protocol("request + CRC exceeds frame buffer"))?;
         for attempt in 0..MAX_RETRIES {
-            let paired = matches!(self.last_response, Some((_, Frame::Feedback)));
             self.wait_for_bus(Frame::Raw).await;
             self.drain_rx();
             self.uart.write_all(&frame).map_err(TransportError::Uart)?;
@@ -315,9 +314,8 @@ where
             self.last_response = Some((Instant::now(), Frame::Raw));
             match result {
                 Ok(()) => {
-                    if !paired {
-                        self.delay.delay_us(INTER_COMMAND_DELAY_US).await;
-                    }
+                    // `wait_for_bus` keeps the gap before the next frame, so
+                    // the planner can use this time
                     return Ok(expected_len);
                 }
                 Err(TransportError::Timeout | TransportError::Corrupt(_)) => {

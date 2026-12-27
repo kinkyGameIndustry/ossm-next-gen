@@ -14,14 +14,19 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod control;
 pub mod diagnostics;
+#[cfg(test)]
+mod e2e;
 mod json;
 pub mod limits;
 pub mod persist;
 pub mod presets;
 pub mod mdns;
+mod pairing;
 pub mod secure;
 mod server;
 pub mod update;
@@ -101,6 +106,8 @@ pub fn start(
 ) {
     control::init(security.control_code, security.change_code);
     persist::init(storage);
+    // From now on apps can get a key of their own
+    modes::machine::shared().access.start();
     spawner.must_spawn(persist::persist_task(motion.clone(), remote));
     for id in 0..CONNECTIONS {
         spawner.must_spawn(server::connection_task(

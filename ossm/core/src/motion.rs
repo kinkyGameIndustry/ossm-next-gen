@@ -3,6 +3,7 @@ use rsruckig::prelude::*;
 
 use crate::background;
 use crate::safety;
+use crate::tuning;
 use crate::tracking::{self, Cycle, Feedback, Limit, Phase, Reaction, Recovery, Step};
 use crate::command::{Cancelled, MotionCommand, StateCommand, StateResponse};
 use crate::state::MotionPhase;
@@ -13,11 +14,52 @@ use crate::{Board, MotionLimits, MotionChannels};
 /// speed is so soft that a reversal overshoots by millimetres.
 const EXPLICIT_ACCELERATION_RAMP_SECS: f64 = 0.05;
 
+/// About how long STOP and pause take, from any speed. It is no jolt:
+/// 600 mm/s brakes with 0.8 g.
+const STOP_SECS: f64 = 0.15;
+
 /// A manual move planned in the background (see `background.rs`) takes over
-/// this many control ticks after it was asked for. The planner runs while the
-/// motion loop waits for its next tick, about 4 ms of every 10 ms on the
-/// ESP32-S3, so a 19 ms plan needs about 50 ms.
-const BACKGROUND_SWAP_TICKS: u64 = 8;
+/// this long after it was asked for. The planner runs while the motion loop
+/// waits for its next tick, about 4 ms of every 10 ms on the ESP32-S3, so a
+/// 19 ms plan needs about 50 ms.
+const BACKGROUND_SWAP_US: u64 = 80_000;
+/// The same for a Torque stroke: reading the position, or the higher update
+/// rate, leaves the planner only about 0.8 ms of every 5 ms, so 19 ms of
+/// planning takes some 120 ms.
+const TORQUE_SWAP_US: u64 = 200_000;
+/// A plan that was not ready in time gets twice as long the next time, up to
+/// this many times its normal time: asked for again with the same time, it
+/// might never be ready.
+const MAX_SWAP_FACTOR: u64 = 8;
+
+/// At a higher update rate, this many updates are judged at a time, and with
+/// more than this many of them too slow the normal rate returns. A few are
+/// expected: planning a stroke takes longer than an update.
+const RATE_CHECK_UPDATES: u32 = 200;
+const RATE_CHECK_SLOW: u32 = 30;
+
+/// While Torque takes the position from the drive's answers, every so many
+/// updates it reads the position to check them.
+const REPLY_CHECK_UPDATES: u64 = 20;
+
+/// How fast a Torque stroke that was slowed down for a rod that cannot keep up
+/// comes back to its planned speed (1/s), and how long it takes to get the
+/// command to the right distance ahead of the rod (s).
+const PACE_UP: f64 = 5.0;
+const PACE_SETTLE_S: f64 = 0.1;
+/// Resistance from which the rod alone sets the pace. Below it, for example
+/// while a heavy attachment gets up to speed, the pace drops less.
+const PACE_FULL: f64 = 0.3;
+
+/// A rod that is far behind but still moves on at this speed (mm/s), or this
+/// part of the planned speed, over the last updates is not blocked.
+const PROGRESS_MM_S: f64 = 20.0;
+const PROGRESS_PART: f64 = 0.3;
+const PROGRESS_UPDATES: usize = 3;
+
+fn progress_speed(target: &MotionTarget) -> f64 {
+    PROGRESS_MM_S.min(PROGRESS_PART * target.velocity)
+}
 
 /// Below this velocity (mm/s) a finished move counts as standing still.
 const SETTLED_VELOCITY: f64 = 0.5;
@@ -68,6 +110,8 @@ struct MotionTarget {
     velocity: f64,
     /// Maximum jerk (mm/s/s/s)
     jerk: f64,
+    /// The jerk without the softness setting, for stopping (mm/s/s/s).
+    stop_jerk: f64,
     /// Maximum acceleration (mm/s/s)
     acceleration: f64,
     /// Velocity at the target (mm/s, signed). 0 stops there.
@@ -123,18 +167,53 @@ pub struct MotionController<'a, B: Board> {
     /// Number of `update` calls, for sample timestamps.
     updates: u64,
     update_interval_us: u64,
+    /// The interval the platform asked for, used unless the tuning asks for
+    /// a higher rate.
+    base_interval_us: u64,
+    /// The platform follows [`Self::update_interval_us`].
+    rate_supported: bool,
+    /// Updates at a higher rate in this check, and those that took too long.
+    rate_updates: u32,
+    rate_slow: u32,
+    /// The rate that turned out too fast, until another one is chosen.
+    too_fast_hz: Option<u16>,
+    /// Trajectory time of this update (µs), for sample timestamps.
+    time_us: u64,
+    /// Longest update since the last published sample (µs).
+    busy_us: u32,
+    /// The drive's own gains, and those in it now.
+    own_gains: Option<tuning::Gains>,
+    gains: Option<tuning::Gains>,
+    /// Tries left to read the drive's own gains.
+    gain_reads: u8,
+    /// The drive's acceleration register for normal tracking.
+    ramp: u16,
+    /// A tuning write failed: not tried again until the next start.
+    tuning_failed: bool,
+    /// Whether the drive's answers hold its position, see [`tuning::Reply`].
+    reply_check: tuning::ReplyCheck,
+    /// Force (0-1) of the stroke in progress, on its way to the setting, and
+    /// the time (µs) of its next step. See [`tracking::ease_force`].
+    force: f64,
+    force_step_at: u64,
+    /// The command behind `target`.
+    command: Option<MotionCommand>,
+    /// Position read or taken from an answer in the previous Torque update.
+    last_actual: Option<f64>,
     /// The position last sent to the board (mm).
     commanded_mm: f64,
     /// The last positions sent, see `tracking::Trail`.
     trail: tracking::Trail,
+    /// Where the rod is without resistance.
+    follower: crate::follow::Follower,
+    /// When the last position of a trajectory was sent (µs).
+    sent_at: u64,
     /// Plans slower than a control tick since the last report.
     slow_plans: u32,
     /// Slowest plan since the last report (µs).
     slowest_plan_us: u64,
-    /// Update count at which the plan times are reported next.
+    /// Trajectory time (µs) at which the plan times are reported next.
     plan_report_at: u64,
-    /// Duration of the previous `update` (µs).
-    last_update_us: u32,
     /// Torque limit last written to the board. Writing it costs a Modbus
     /// round trip, so it is only written when it changes.
     applied_torque: Option<f64>,
@@ -150,6 +229,9 @@ pub struct MotionController<'a, B: Board> {
     // demonstrates that the mechanism can still travel freely.
     blocked_direction: Option<f64>,
     disable_pending: bool,
+    /// A move that was handed over but had not started when Pause came: Resume
+    /// starts it.
+    held_move: Option<MotionCommand>,
     /// The next transition to `Disabled` keeps the zero point (a regular
     /// disable of a homed motor)
     keep_home: bool,
@@ -175,7 +257,15 @@ pub struct MotionController<'a, B: Board> {
     /// Background plans taken over, missed swaps and the slowest plan (µs)
     /// since the last report.
     background_plans: u32,
+    /// How fast a Torque stroke is run through: 1 as planned, less while the
+    /// rod cannot keep up (see [`Self::adapt_pace`]).
+    pace: f64,
+    /// Where the rod was at the last updates of a Torque stroke, newest first
+    /// (time in µs, mm).
+    rod_path: [Option<(u64, f64)>; PROGRESS_UPDATES],
     missed_swaps: u32,
+    /// How many times longer than normal the next background plan gets.
+    swap_factor: u64,
     slowest_background_us: u64,
     /// Plans Ruckig only managed once relaxed, since the last report.
     relaxed_plans: u32,
@@ -183,6 +273,8 @@ pub struct MotionController<'a, B: Board> {
 
 /// A manual move planned in the background.
 struct Pending {
+    /// Acceleration and jerk limits it is planned with.
+    limits: (f64, f64),
     generation: u32,
     /// The update at which the plan takes over.
     swap_at: u64,
@@ -222,12 +314,30 @@ impl<'a, B: Board> MotionController<'a, B> {
             output: OutputParameter::new(None),
             updates: 0,
             update_interval_us: (update_interval_secs * 1_000_000.0) as u64,
+            base_interval_us: (update_interval_secs * 1_000_000.0) as u64,
+            rate_supported: false,
+            rate_updates: 0,
+            rate_slow: 0,
+            too_fast_hz: None,
+            time_us: 0,
+            busy_us: 0,
+            own_gains: None,
+            gains: None,
+            gain_reads: 3,
+            ramp: tuning::Settings::NEUTRAL.ramp(),
+            tuning_failed: false,
+            reply_check: tuning::ReplyCheck::default(),
+            force: 1.0,
+            force_step_at: 0,
+            command: None,
+            last_actual: None,
             commanded_mm,
             trail: tracking::Trail::new(commanded_mm),
+            follower: crate::follow::Follower::new(commanded_mm),
+            sent_at: 0,
             slow_plans: 0,
             slowest_plan_us: 0,
             plan_report_at: 0,
-            last_update_us: 0,
             applied_torque: None,
             feedback: None,
             recovery: None,
@@ -236,6 +346,7 @@ impl<'a, B: Board> MotionController<'a, B> {
             stroke_origin: commanded_mm,
             blocked_direction: None,
             disable_pending: false,
+            held_move: None,
             keep_home: false,
             home_kept: false,
             kept_at: None,
@@ -245,7 +356,10 @@ impl<'a, B: Board> MotionController<'a, B> {
             generation: 0,
             active_id: 0,
             background_plans: 0,
+            pace: 1.0,
+            rod_path: [None; PROGRESS_UPDATES],
             missed_swaps: 0,
+            swap_factor: 1,
             slowest_background_us: 0,
             relaxed_plans: 0,
         }
@@ -259,8 +373,187 @@ impl<'a, B: Board> MotionController<'a, B> {
     pub async fn update(&mut self) -> Result<(), B::Error> {
         let started = embassy_time::Instant::now();
         let result = self.update_inner().await;
-        self.last_update_us = started.elapsed().as_micros().min(u32::MAX as u64) as u32;
+        let busy_us = started.elapsed().as_micros();
+        self.busy_us = self.busy_us.max(busy_us.min(u32::MAX as u64) as u32);
+        self.check_rate(busy_us);
         result
+    }
+
+    /// Lets the tuning change the update rate. From then on the caller must
+    /// wait [`update_interval_us`](Self::update_interval_us), read after each
+    /// update, until the next one.
+    pub fn allow_rate_changes(&mut self) {
+        self.rate_supported = true;
+    }
+
+    /// Time from this update to the next (µs).
+    pub fn update_interval_us(&self) -> u64 {
+        self.update_interval_us
+    }
+
+    /// Runs at a higher rate than the platform asked for.
+    pub fn fast(&self) -> bool {
+        self.update_interval_us < self.base_interval_us
+    }
+
+    /// Back to the normal rate when updates keep taking longer than the
+    /// time there is for them.
+    fn check_rate(&mut self, busy_us: u64) {
+        if !self.fast() || self.state != MotionState::Moving {
+            return;
+        }
+        self.rate_updates += 1;
+        self.rate_slow += u32::from(busy_us > self.update_interval_us);
+        if self.rate_updates >= RATE_CHECK_UPDATES {
+            if self.rate_slow > RATE_CHECK_SLOW {
+                let rate = tuning::settings().rate_hz;
+                log::warn!("{} of {} updates too slow for {} Hz: back to the normal rate", self.rate_slow, self.rate_updates, rate);
+                self.too_fast_hz = Some(rate);
+            }
+            self.rate_updates = 0;
+            self.rate_slow = 0;
+        }
+    }
+
+    /// Takes over the update rate of the tuning. A trajectory is a function
+    /// of time, so this may happen in the middle of one. Standing still needs
+    /// no higher rate. Torque stays at the normal one: it takes about 6 ms per
+    /// update on an ESP32-S3, so at 200 Hz the commands reached the motor
+    /// late and unevenly, which made it stutter.
+    fn apply_rate(&mut self, settings: &tuning::Settings) {
+        if self.too_fast_hz.is_some_and(|rate| rate != settings.rate_hz) {
+            self.too_fast_hz = None;
+        }
+        // A background plan counts its updates at the rate it was asked at
+        if !self.rate_supported || self.pending.is_some() {
+            return;
+        }
+        let free = matches!(
+            self.state,
+            MotionState::Ready | MotionState::Moving | MotionState::PostHome | MotionState::Stopping(_)
+        ) && !self.suspended()
+            && self.blocked_direction.is_none();
+        let torque = tracking::enabled() || self.target.is_some_and(|t| t.torque.is_some());
+        // Manual moves are planned in the background all the time, which needs
+        // the time between updates at the normal rate
+        let manual = !torque && self.target.is_some_and(|t| t.explicit_acceleration);
+        let interval = if free && !manual && !torque && self.too_fast_hz.is_none() {
+            self.base_interval_us.min(1_000_000 / u64::from(settings.rate_hz.max(1)))
+        } else {
+            self.base_interval_us
+        };
+        if interval != self.update_interval_us {
+            self.update_interval_us = interval;
+            self.ruckig.delta_time = interval as f64 / 1_000_000.0;
+            self.rate_updates = 0;
+            self.rate_slow = 0;
+        }
+    }
+
+    /// Brings the drive's registers in line with the tuning, at most one per
+    /// update and only while the rod stands still. Switched off, the drive
+    /// gets its own gains back: homing then runs with those, and a restart of
+    /// the controller reads them, not the tuned ones.
+    async fn apply_drive_tuning(&mut self, settings: &tuning::Settings) {
+        let off = self.state == MotionState::Disabled;
+        if self.tuning_failed
+            || self.disable_pending
+            || !(off || matches!(self.state, MotionState::Ready | MotionState::Paused))
+            || self.suspended()
+            || self.blocked_direction.is_some()
+            || !self.channels.state_cmd.is_empty()
+        {
+            return;
+        }
+        let result = if self.own_gains.is_none() && self.gain_reads > 0 {
+            self.gain_reads -= 1;
+            match self.board.drive_gains().await {
+                Ok(gains) => {
+                    self.own_gains = gains.map(tuning::original_gains);
+                    self.gains = gains;
+                    self.gain_reads = 0;
+                    if let Some(gains) = gains {
+                        log::info!("Gains of the drive: {:?}", gains);
+                    }
+                }
+                Err(e) => log::warn!("Could not read the gains of the drive: {:?}", e),
+            }
+            Ok(())
+        } else if !off && self.ramp != settings.ramp() {
+            let ramp = settings.ramp();
+            let result = self.board.set_drive_ramp(ramp).await;
+            if result.is_ok() {
+                self.ramp = ramp;
+            }
+            result
+        } else if let (Some(own), Some(now)) = (self.own_gains, self.gains.as_mut()) {
+            let wanted = if off { own } else { settings.gains(&own) };
+            match wanted.difference(now) {
+                Some(gain) => {
+                    let value = wanted.get(gain);
+                    let result = self.board.set_drive_gain(gain, value).await;
+                    if result.is_ok() {
+                        now.set(gain, value);
+                        log::info!("{:?} of the drive: {}", gain, value);
+                    }
+                    result
+                }
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            log::error!("Could not tune the drive: {:?}", e);
+            self.tuning_failed = true;
+        }
+    }
+
+    /// Sets all tuned gains at once, before the first move: a pattern stands
+    /// still for one update per stroke, so [`Self::apply_drive_tuning`] alone
+    /// left the first strokes to the drive's own, much stiffer gains (heavy
+    /// shocks at speed on a 57AIM).
+    async fn tune_after_home(&mut self) {
+        let (Some(own), false) = (self.own_gains, self.tuning_failed) else {
+            return;
+        };
+        let wanted = tuning::settings().gains(&own);
+        while let Some(now) = self.gains.as_mut()
+            && let Some(gain) = wanted.difference(now)
+        {
+            let value = wanted.get(gain);
+            if let Err(e) = self.board.set_drive_gain(gain, value).await {
+                log::error!("Could not tune the drive: {:?}", e);
+                self.tuning_failed = true;
+                return;
+            }
+            now.set(gain, value);
+            log::info!("{:?} of the drive: {}", gain, value);
+        }
+    }
+
+    fn publish_tuning(&self) {
+        let status = tuning::Status {
+            rate_supported: self.rate_supported,
+            rate_hz: (1_000_000 / self.update_interval_us.max(1)) as u16,
+            too_fast: self.too_fast_hz.is_some(),
+            own: self.own_gains,
+            now: self.gains,
+            ramp: self.ramp,
+            failed: self.tuning_failed,
+            reply: self.reply_check.verdict,
+        };
+        if tuning::status() != status {
+            tuning::publish(status);
+        }
+    }
+
+    /// The highest acceleration: of the machine, or of the drive's own curve
+    /// when that is lower. A faster plan would make the rod lag behind and
+    /// overshoot.
+    fn max_acceleration(&self) -> f64 {
+        let machine = self.limits.max_acceleration_mm_s2;
+        self.board.ramp_limit_mm_s2(self.ramp).map_or(machine, |drive| drive.min(machine))
     }
 
     async fn update_inner(&mut self) -> Result<(), B::Error> {
@@ -274,6 +567,9 @@ impl<'a, B: Board> MotionController<'a, B> {
             self.drive_fault(crate::fault::Fault::MotorUnresponsive).await;
             return Err(e);
         }
+        let settings = tuning::settings();
+        self.apply_drive_tuning(&settings).await;
+        self.ease_force().await;
 
         if let Err(e) = self.advance_motion().await {
             self.drive_fault(crate::fault::Fault::MotorUnresponsive).await;
@@ -294,9 +590,19 @@ impl<'a, B: Board> MotionController<'a, B> {
 
         if self.suspended() { self.publish_state(); }
         self.publish_tracking();
-        self.publish_sample();
+        self.publish_tuning();
+        // At higher rates every second sample: receivers are made for about
+        // 100 per second
+        if !self.fast() || self.update_interval_us * 2 > self.base_interval_us || self.updates.is_multiple_of(2) {
+            self.publish_sample();
+            self.busy_us = 0;
+        }
         self.report_plans();
         self.updates += 1;
+        // Last: the wait until the next update and the step of its sample must
+        // be the same
+        self.apply_rate(&settings);
+        self.time_us += self.update_interval_us;
 
         Ok(())
     }
@@ -309,6 +615,9 @@ impl<'a, B: Board> MotionController<'a, B> {
         // A stop must never run the old braking trajectory from before a slip.
         if matches!(cmd, StateCommand::EndTorque | StateCommand::Disable) {
             let _ = self.channels.move_cmd.try_receive();
+        }
+        if matches!(cmd, StateCommand::EndTorque | StateCommand::Disable | StateCommand::Home) {
+            self.held_move = None;
         }
         // Pausing during resistance handling holds where the rod is: Resume
         // continues the pattern.
@@ -347,7 +656,8 @@ impl<'a, B: Board> MotionController<'a, B> {
             | (MotionState::Disabled, StateCommand::Disable) => {
                 self.respond(StateResponse::Completed);
             }
-            (MotionState::Enabled | MotionState::Ready, StateCommand::Disable) => {
+            // PostHome creeps, so it needs no braking
+            (MotionState::Enabled | MotionState::Ready | MotionState::PostHome, StateCommand::Disable) => {
                 self.disable().await;
                 self.respond(StateResponse::Completed);
             }
@@ -402,6 +712,19 @@ impl<'a, B: Board> MotionController<'a, B> {
                 self.stop(StopReason::Pause);
                 self.respond(StateResponse::Completed);
             }
+            // Between two moves: the next one must not start after the pause
+            (MotionState::Ready, StateCommand::Pause) => {
+                if let Ok(cmd) = self.channels.move_cmd.try_receive() {
+                    self.held_move = Some(cmd);
+                }
+                self.respond(StateResponse::Completed);
+            }
+            (MotionState::Ready, StateCommand::Resume) => {
+                if let Some(cmd) = self.held_move.take() {
+                    self.process_move_command(cmd).await;
+                }
+                self.respond(StateResponse::Completed);
+            }
 
             (MotionState::Paused, StateCommand::Resume) => {
                 self.resume().await;
@@ -417,6 +740,7 @@ impl<'a, B: Board> MotionController<'a, B> {
     }
 
     async fn process_move_command(&mut self, cmd: MotionCommand) {
+        self.held_move = None;
         match self.state {
             MotionState::Ready => {
                 if self.blocked_direction.is_some() && cmd.torque.is_none() {
@@ -432,11 +756,19 @@ impl<'a, B: Board> MotionController<'a, B> {
             // Manual control: plan the new target in the background, so the
             // motion loop keeps its pace
             MotionState::Moving if cmd.retarget && cmd.acceleration.is_some() && background::available() => {
-                self.target = Some(self.make_target(cmd));
+                let target = self.make_target(cmd);
+                self.command = Some(cmd);
+                self.target = Some(target);
                 self.apply_torque().await;
-                if self.applied_torque.is_some() && !self.request_background_plan(true) {
+                if self.applied_torque.is_some()
+                    && !self.request_background_plan(true, (target.acceleration, target.jerk))
+                {
                     self.sync_ruckig();
                 }
+            }
+
+            MotionState::Moving if cmd.torque.is_some() && self.target.is_some_and(|t| t.torque.is_some()) => {
+                self.change_torque_stroke(cmd).await;
             }
 
             MotionState::Moving => {
@@ -468,6 +800,10 @@ impl<'a, B: Board> MotionController<'a, B> {
 
     /// End the run without latching an ordinary Torque obstruction.
     async fn stop_torque(&mut self) {
+        log::warn!(
+            "Torque switches the motor off: {:?}, at {:.1} mm, {:?}, turning {}",
+            self.state, self.commanded_mm, self.cycle, self.blocked_direction.is_some()
+        );
         let _ = self.channels.move_cmd.try_receive();
         self.channels.move_resp.signal(Err(Cancelled));
         if matches!(self.state, MotionState::Stopping(StopReason::Disable | StopReason::Home | StopReason::EndTorque)) {
@@ -527,11 +863,64 @@ impl<'a, B: Board> MotionController<'a, B> {
         self.enter_fault();
     }
 
+    /// Slows a Torque stroke down to what the rod can follow. Against a load it
+    /// may still move, only slower than planned. Going on at the planned speed
+    /// ended in a resistance event, which takes away the push and starts
+    /// slowly: again and again, that is stuttering. Instead, the command goes
+    /// as fast as the rod, half the error limit further ahead than without
+    /// load. It never goes slower than a rod that counts as blocked, so one
+    /// that is held gets behind as before.
+    fn adapt_pace(&mut self, actual: f64, resistance: f32, speed: Option<f64>, target: &MotionTarget) {
+        if self.state != MotionState::Moving {
+            self.pace = 1.0;
+            return;
+        }
+        let up = self.pace + PACE_UP * self.update_interval_us as f64 / 1_000_000.0;
+        let planned = self.output.new_velocity[0] / self.pace;
+        let ahead = (self.commanded_mm - actual) * planned.signum();
+        let wanted = match speed.map(|v| v * planned.signum()) {
+            Some(speed) if resistance > 0.0 && ahead > 0.0 && planned.abs() > SETTLED_VELOCITY => {
+                let room = self.follower.trailing(speed.max(0.0)) + f64::from(tracking::settings().error_mm) / 2.0;
+                let follow = speed + (room - ahead) / PACE_SETTLE_S;
+                (follow.max(progress_speed(target)) / planned.abs()).max(1.0 - f64::from(resistance) / PACE_FULL)
+            }
+            _ => 1.0,
+        };
+        self.pace = wanted.min(up).min(1.0);
+    }
+
+    /// Speed of the rod at `actual` over the last updates (mm/s).
+    fn rod_speed(&self, actual: f64, now: u64) -> Option<f64> {
+        let (then, from) = self.rod_path[PROGRESS_UPDATES - 1]?;
+        Some((actual - from) / (now.saturating_sub(then).max(1) as f64 / 1e6))
+    }
+
+    /// A rod with this speed is behind, but still moves on to its target.
+    fn progresses(&self, actual: f64, speed: Option<f64>, target: &MotionTarget) -> bool {
+        let to_go = target.position - actual;
+        self.state == MotionState::Moving
+            && (self.commanded_mm - actual) * to_go > 0.0
+            && speed.is_some_and(|v| v * to_go.signum() >= progress_speed(target))
+    }
+
+    /// Checks an answer of the drive against the positions read before and
+    /// after it.
+    fn compare_reply(&mut self, reply: f64, before: f64, actual: f64) {
+        let mut newest = self.trail.recent(self.update_interval_us);
+        let step = newest.next().unwrap_or(0.0) - newest.next().unwrap_or(0.0);
+        self.reply_check.compare(reply, before, actual, step, self.trail.recent(self.update_interval_us));
+    }
+
     async fn advance_motion(&mut self) -> Result<(), B::Error> {
+        // Taken every update, so it is never an old one
+        let reply = self.board.position_reply();
         // Only Torque issues moves with an explicit output fraction. In particular,
         // never poll the drive in Ready, during homing, or for ordinary moves.
         let Some(target) = self.target.filter(|t| t.torque.is_some()) else {
             self.feedback = None;
+            self.last_actual = None;
+            self.pace = 1.0;
+            self.rod_path = [None; PROGRESS_UPDATES];
             if self.state == MotionState::Disabled && self.home_kept {
                 self.follow_by_hand().await;
             }
@@ -542,7 +931,25 @@ impl<'a, B: Board> MotionController<'a, B> {
         let paused = self.state == MotionState::Paused;
         let sample_current = paused && self.updates % 20 == 0
             && self.channels.state_cmd.is_empty() && self.channels.move_cmd.is_empty();
-        let Some((actual, amps)) = self.board.feedback(sample_current).await? else {
+        let handling = self.suspended() || self.blocked_direction.is_some();
+        let measured = self.reply_check.verdict == tuning::Reply::Measured;
+        self.follower.set_gains(self.gains);
+        if reply.is_some() {
+            // The answer came with the previous command
+            self.follower.advance(self.sent_at);
+        }
+        // An answer is a position of just now. Resistance is only taken from
+        // a read.
+        let answer = reply.filter(|actual| {
+            measured && !handling && self.state == MotionState::Moving
+                && self.follower.follows(self.commanded_mm)
+                && !self.follower.resisted(self.excess(*actual), f64::from(tracking::settings().error_mm))
+        });
+        let sample = match answer {
+            Some(actual) => Some((actual, None)),
+            None => self.board.feedback(sample_current).await?,
+        };
+        let Some((actual, amps)) = sample else {
             if self.suspended() || self.blocked_direction.is_some() {
                 self.drive_fault(crate::fault::Fault::MotorUnresponsive).await;
                 return Ok(());
@@ -552,24 +959,40 @@ impl<'a, B: Board> MotionController<'a, B> {
         // Read every update, so changes apply right away.
         let cfg = tracking::settings();
         let error = self.commanded_mm - actual;
-        // Measured against the recent commands, so the drive's reporting
-        // delay is not taken for resistance at speed. A command set outside
-        // the planner (a recovery, a hold) starts a new trail.
+        // Measured against where a free rod is by now, so trailing the
+        // commands at speed is not taken for resistance. A command set
+        // outside the planner (a recovery, a hold) starts over.
+        let now = embassy_time::Instant::now().as_micros();
         if self.trail.newest() != self.commanded_mm {
             self.trail = tracking::Trail::new(self.commanded_mm);
         }
-        let lag_error = self.trail.error(actual);
+        if !self.follower.follows(self.commanded_mm) {
+            self.follower.restart(actual, self.commanded_mm, now);
+        } else if answer.is_none() {
+            self.follower.advance(now);
+        }
+        let error_mm = f64::from(cfg.error_mm);
+        let excess = self.excess(actual);
+        let resisted = self.follower.resisted(excess, error_mm);
+        let resistance = if handling { 1.0 } else { self.follower.resistance(excess, error_mm) };
+        if !handling && !resisted && self.state == MotionState::Moving {
+            self.follower.learn(actual);
+        }
+        let before = self.last_actual.replace(actual);
+        if answer.is_none() && !handling && let (Some(reply), Some(before)) = (reply, before) {
+            self.compare_reply(reply, before, actual);
+        }
         let min = self.limits.min_position_mm;
         let max = self.limits.max_position_mm;
         if !actual.is_finite() || actual < min - 2.0 || actual > max + 2.0 {
             self.drive_fault(crate::fault::Fault::Tracking).await;
             return Ok(());
         }
-        let now = embassy_time::Instant::now().as_micros();
         let recovering = self.suspended();
         self.feedback = Some(Feedback {
             position_mm: actual,
             error_mm: error,
+            resistance,
             current_a: if paused {
                 amps.or_else(|| self.feedback.and_then(|f| f.current_a))
             } else {
@@ -583,13 +1006,32 @@ impl<'a, B: Board> MotionController<'a, B> {
         }
 
         let turning = self.blocked_direction.is_some();
-        if self.recovery.is_none() && (turning || lag_error.abs() >= f64::from(cfg.error_mm)) {
-            if lag_error.abs() > 30.0 {
+        let sampled_at = if answer.is_some() { self.sent_at } else { now };
+        let speed = self.rod_speed(actual, sampled_at);
+        let progresses = self.progresses(actual, speed, &target);
+        self.rod_path.rotate_right(1);
+        self.rod_path[0] = Some((sampled_at, actual));
+        if self.recovery.is_none() && (turning || (resisted && !progresses) || excess.abs() > 30.0) {
+            if excess.abs() > 30.0 {
                 self.drive_fault(crate::fault::Fault::Tracking).await;
                 return Ok(());
             }
             let start = actual.clamp(min, max);
             let remaining = target.position - start;
+            // Behind while no stroke runs: against something right at the turn,
+            // or pushed by hand. Go on from where the rod is.
+            match self.state {
+                MotionState::Ready if !turning => {
+                    self.board.set_position(start).await?;
+                    self.commanded_mm = start;
+                    self.input.current_position[0] = start;
+                    self.input.current_velocity[0] = 0.0;
+                    self.input.current_acceleration[0] = 0.0;
+                    return Ok(());
+                }
+                MotionState::Paused | MotionState::Stopping(StopReason::Pause) => return self.pause_in_place().await,
+                _ => {}
+            }
             if self.state != MotionState::Moving || target.velocity < 1.0
                 || self.blocked_direction.is_some_and(|d| d * remaining >= 0.0 || remaining.abs() < 1.0)
             {
@@ -622,8 +1064,20 @@ impl<'a, B: Board> MotionController<'a, B> {
             return Ok(());
         }
 
+        if self.recovery.is_none() {
+            self.adapt_pace(actual, resistance, speed, &target);
+        }
         let Some(recovery) = &mut self.recovery else {
-            return self.tick().await;
+            self.tick().await?;
+            // Now and then the answer is checked against a read. After the
+            // command: before it, the read held up the motor
+            if let (Some(reply), Some(before)) = (answer, before)
+                && self.updates.is_multiple_of(REPLY_CHECK_UPDATES)
+                && let Some((actual, _)) = self.board.feedback(false).await?
+            {
+                self.compare_reply(reply, before, actual);
+            }
+            return Ok(());
         };
         let position = actual.clamp(min, max);
         let step = recovery.advance(position, now, cfg.detect_ms);
@@ -631,10 +1085,23 @@ impl<'a, B: Board> MotionController<'a, B> {
         let phase = self.cycle.map(|c| c.phase);
         match step {
             Step::Invalid => self.drive_fault(crate::fault::Fault::Tracking).await,
+            // Blocked on the way back too: no direction is free.
+            Step::Turn | Step::Timeout if turning => self.stop_torque().await,
+            // Held while giving way: stay there and try again, but not for ever.
+            Step::Turn | Step::Timeout if phase == Some(Phase::Give) => {
+                let stuck = self.cycle.as_mut().map_or(0, |cycle| {
+                    cycle.stuck += 1;
+                    cycle.stuck
+                });
+                if stuck >= tracking::MAX_STUCK {
+                    self.stop_torque().await;
+                } else {
+                    self.start_hold(position, now).await?;
+                }
+            }
+            // No progress, or so little that it takes much too long
+            Step::Turn | Step::Timeout if self.cycle.is_some() => self.blocked(position, now, &cfg).await?,
             Step::Timeout => self.stop_torque().await,
-            // Blocked on the way back too, or while giving way: no direction is free.
-            Step::Turn if turning || phase == Some(Phase::Give) => self.stop_torque().await,
-            Step::Turn if self.cycle.is_some() => self.blocked(position, now, &cfg).await?,
             Step::Follow => {
                 self.board.set_position(command).await?;
                 self.commanded_mm = command;
@@ -647,7 +1114,12 @@ impl<'a, B: Board> MotionController<'a, B> {
                     }
                 }
             }
-            Step::Settled if phase == Some(Phase::Give) => self.start_hold(position, now).await?,
+            Step::Settled if phase == Some(Phase::Give) => {
+                if let Some(cycle) = self.cycle.as_mut() {
+                    cycle.stuck = 0;
+                }
+                self.start_hold(position, now).await?;
+            }
             Step::Turn => self.turn_back(position).await?,
             Step::Settled => {
                 // Passed (or caught up): back to the pattern, with the full
@@ -672,6 +1144,18 @@ impl<'a, B: Board> MotionController<'a, B> {
             }
         }
         Ok(())
+    }
+
+    /// How far the rod is from where it can be without resistance (mm). A
+    /// drive that does not tell its gains may also be anywhere along the last
+    /// commands: how it follows is not known.
+    fn excess(&self, actual: f64) -> f64 {
+        let excess = self.follower.excess(actual);
+        if self.gains.is_some() {
+            return excess;
+        }
+        let trailing = self.trail.error(actual, self.update_interval_us);
+        if trailing.abs() < excess.abs() { trailing } else { excess }
     }
 
     /// Recovery, or Torque's handling of resistance, has taken over from
@@ -829,13 +1313,28 @@ impl<'a, B: Board> MotionController<'a, B> {
             return Ok(());
         }
 
-        if self.state == MotionState::Moving {
+        let paced = self.pace < 1.0 && self.state == MotionState::Moving && self.trajectory_runs();
+        if paced {
+            // Plans made for the planned speed would take over in the wrong
+            // place. From here the trajectory is only sampled, slower
+            self.pending = None;
+            self.generation = self.generation.wrapping_add(1);
+            self.following = true;
+            if let Some(target) = self.target
+                && (self.input.target_position[0] != target.position || self.input.max_velocity[0] != target.velocity)
+            {
+                self.sync_ruckig();
+            }
+        } else if self.state == MotionState::Moving {
             self.swap_background_plan();
             // A live reduction may have used the old limits to brake. Once
             // braking ends, use the lower limits for the rest of this stroke.
             let v = self.input.current_velocity[0];
             let a = self.input.current_acceleration[0];
-            if let Some(target) = self.target.filter(|t| t.torque.is_some())
+            let torque = self.target.filter(|t| t.torque.is_some());
+            if let Some(target) = torque.filter(|_| background::available()) {
+                self.follow_target(&target);
+            } else if let Some(target) = torque
                 && self.input.control_interface == ControlInterface::Position
                 && (self.input.max_acceleration[0] > target.acceleration
                     || self.input.max_jerk[0] > target.jerk)
@@ -857,7 +1356,7 @@ impl<'a, B: Board> MotionController<'a, B> {
             let mut level = 0;
             while result.is_err() {
                 level += 1;
-                let (acceleration, jerk) = (self.limits.max_acceleration_mm_s2, self.limits.max_jerk_mm_s3);
+                let (acceleration, jerk) = (self.max_acceleration(), self.limits.max_jerk_mm_s3);
                 if !background::relax(&mut self.input, level, acceleration, jerk) {
                     break;
                 }
@@ -900,6 +1399,8 @@ impl<'a, B: Board> MotionController<'a, B> {
         }
         self.commanded_mm = mm;
         self.trail.push(mm);
+        self.sent_at = embassy_time::Instant::now().as_micros();
+        self.follower.sent(mm, self.sent_at);
         self.output.pass_to_input(&mut self.input);
         self.publish_state();
 
@@ -979,20 +1480,18 @@ impl<'a, B: Board> MotionController<'a, B> {
         Ok(())
     }
 
-    /// Asks the background planner for a trajectory to the current target,
-    /// starting from where the trajectory being followed will be
-    /// `BACKGROUND_SWAP_TICKS` ticks after its last sample. `sampled` tells
-    /// whether this update has already taken its sample (after `tick`), which
-    /// decides at which update the plan takes over. False when the state cannot
-    /// be predicted (the trajectory ends before then), so the caller plans now.
-    fn request_background_plan(&mut self, sampled: bool) -> bool {
-        let Some(target) = self.target else {
-            return false;
-        };
-        let dt = self.update_interval_us as f64 / 1_000_000.0;
-        let at = self.output.time + BACKGROUND_SWAP_TICKS as f64 * dt;
+    fn swap_ticks(&self) -> u64 {
+        let torque = self.target.is_some_and(|t| t.torque.is_some());
+        let swap_us = if torque { TORQUE_SWAP_US } else { BACKGROUND_SWAP_US };
+        swap_us * self.swap_factor / self.update_interval_us.max(1)
+    }
+
+    /// Position, velocity and acceleration at the update where a plan asked
+    /// for now takes over. `None` when the trajectory ends before then.
+    fn state_at_swap(&self) -> Option<(f64, f64, f64)> {
+        let at = self.output.time + self.swap_ticks() as f64 * self.update_interval_us as f64 / 1_000_000.0;
         if self.output.time < 0.0 || at > self.output.trajectory.get_duration() {
-            return false;
+            return None;
         }
         let mut position = self.output.new_position.clone();
         let mut velocity = self.output.new_velocity.clone();
@@ -1005,18 +1504,42 @@ impl<'a, B: Board> MotionController<'a, B> {
             &mut None,
             &mut None,
         );
+        Some((position[0], velocity[0], acceleration[0]))
+    }
+
+    /// Asks the background planner for a trajectory to the current target,
+    /// starting from where the trajectory being followed will be
+    /// [`BACKGROUND_SWAP_US`] after its last sample. `sampled` tells
+    /// whether this update has already taken its sample (after `tick`), which
+    /// decides at which update the plan takes over. False when the state cannot
+    /// be predicted (the trajectory ends before then), so the caller plans now.
+    fn request_background_plan(&mut self, sampled: bool, (acceleration_limit, jerk_limit): (f64, f64)) -> bool {
+        let Some(target) = self.target else {
+            return false;
+        };
+        let dt = self.update_interval_us as f64 / 1_000_000.0;
+        let swap_ticks = self.swap_ticks();
+        let Some((position, velocity, acceleration)) = self.state_at_swap() else {
+            return false;
+        };
 
         let mut input = self.input.clone();
         input.control_interface = ControlInterface::Position;
-        input.duration_discretization = DurationDiscretization::Discrete;
-        input.current_position[0] = position[0];
-        input.current_velocity[0] = velocity[0];
-        input.current_acceleration[0] = acceleration[0];
+        // Rounded to whole updates, a plan can get a detour in speed. Only
+        // moves that are followed up while passing their target need that
+        input.duration_discretization = if target.torque.is_some() {
+            DurationDiscretization::Continuous
+        } else {
+            DurationDiscretization::Discrete
+        };
+        input.current_position[0] = position;
+        input.current_velocity[0] = velocity;
+        input.current_acceleration[0] = acceleration;
         input.target_position[0] = target.position;
         input.target_velocity[0] = target.arrival_velocity;
         input.max_velocity[0] = target.velocity;
-        input.max_acceleration[0] = target.acceleration;
-        input.max_jerk[0] = target.jerk;
+        input.max_acceleration[0] = acceleration_limit;
+        input.max_jerk[0] = jerk_limit;
         input.minimum_duration = target.min_duration;
 
         // A request replaces one still pending
@@ -1027,9 +1550,10 @@ impl<'a, B: Board> MotionController<'a, B> {
             delta_time: dt,
         });
         self.pending = Some(Pending {
+            limits: (acceleration_limit, jerk_limit),
             generation: self.generation,
             // The update whose sample is `at`
-            swap_at: self.updates + BACKGROUND_SWAP_TICKS - u64::from(!sampled),
+            swap_at: self.updates + swap_ticks - u64::from(!sampled),
             active: self.active_id,
         });
         true
@@ -1051,6 +1575,7 @@ impl<'a, B: Board> MotionController<'a, B> {
         }
         match background::take(pending.generation) {
             Some(done) => {
+                self.swap_factor = 1;
                 self.slowest_background_us = self.slowest_background_us.max(done.micros);
                 match done.trajectory {
                     Some(trajectory) => {
@@ -1071,10 +1596,11 @@ impl<'a, B: Board> MotionController<'a, B> {
             }
             None => {
                 self.missed_swaps += 1;
+                self.swap_factor = (self.swap_factor * 2).min(MAX_SWAP_FACTOR);
                 // Its result would come too late now
                 self.generation = self.generation.wrapping_add(1);
                 // Called before this update's sample
-                if !self.request_background_plan(false) {
+                if !self.request_background_plan(false, pending.limits) {
                     self.sync_ruckig();
                 }
             }
@@ -1083,7 +1609,7 @@ impl<'a, B: Board> MotionController<'a, B> {
 
     /// The next point of a trajectory planned in the background.
     fn sample_followed(&mut self) -> RuckigResult {
-        self.output.time += self.update_interval_us as f64 / 1_000_000.0;
+        self.output.time += self.pace * self.update_interval_us as f64 / 1_000_000.0;
         self.output.trajectory.at_time(
             self.output.time,
             &mut Some(&mut self.output.new_position),
@@ -1092,6 +1618,11 @@ impl<'a, B: Board> MotionController<'a, B> {
             &mut Some(&mut self.output.new_jerk),
             &mut None,
         );
+        if self.pace < 1.0 {
+            // As it really moves: a stop or new plan goes on from here
+            self.output.new_velocity[0] *= self.pace;
+            self.output.new_acceleration[0] *= self.pace * self.pace;
+        }
         if self.output.time > self.output.trajectory.get_duration() {
             RuckigResult::Finished
         } else {
@@ -1122,7 +1653,7 @@ impl<'a, B: Board> MotionController<'a, B> {
 
     /// Reports the plan statistics every 10 s.
     fn report_plans(&mut self) {
-        if self.updates >= self.plan_report_at {
+        if self.time_us >= self.plan_report_at {
             if self.slow_plans > 0 {
                 log::warn!(
                     "Ruckig: {} plans slower than a tick in 10 s, slowest {} us",
@@ -1147,7 +1678,7 @@ impl<'a, B: Board> MotionController<'a, B> {
             self.background_plans = 0;
             self.missed_swaps = 0;
             self.slowest_background_us = 0;
-            self.plan_report_at = self.updates + 10_000_000 / self.update_interval_us.max(1);
+            self.plan_report_at = self.time_us + 10_000_000;
         }
     }
 
@@ -1157,6 +1688,7 @@ impl<'a, B: Board> MotionController<'a, B> {
         if let Some(start_mm) = self.kept_at.take() {
             crate::homing::kept();
             log::info!("Kept the zero point: starting at {:.1} mm without homing", start_mm);
+            self.tune_after_home().await;
             self.start_after_home(start_mm);
             // Stays where it is, unless shallower than the rail allows
             self.input.target_position[0] = start_mm.clamp(self.limits.min_position_mm, self.limits.max_position_mm);
@@ -1164,11 +1696,17 @@ impl<'a, B: Board> MotionController<'a, B> {
         }
         crate::homing::started();
         let started = embassy_time::Instant::now();
+        // Homing writes the acceleration register when it is done
+        self.ramp = tuning::settings().ramp();
         if let Err(e) = self.board.home().await {
             log::error!("Board home failed: {:?}", e);
             self.transition(MotionState::Disabled);
             crate::homing::failed();
             return Err(e);
+        }
+        if crate::homing::stop_requested() {
+            self.end_homing().await;
+            return Ok(());
         }
         let mut start_mm = 0.0;
         match self
@@ -1208,17 +1746,35 @@ impl<'a, B: Board> MotionController<'a, B> {
             }
         }
 
+        if crate::homing::stop_requested() {
+            self.end_homing().await;
+            return Ok(());
+        }
         let duration_ms = started.elapsed().as_millis().min(u32::MAX as u64) as u32;
         crate::homing::succeeded(duration_ms);
+        self.tune_after_home().await;
         self.start_after_home(start_mm);
         Ok(())
+    }
+
+    /// Stopped while it homed. The disable that asked for it still follows.
+    async fn end_homing(&mut self) {
+        log::info!("Homing stopped");
+        crate::homing::stopped();
+        self.disable().await;
     }
 
     /// Checks the kept zero point first: enabling changes what tells a
     /// restarted drive.
     async fn enable_board(&mut self) -> Result<(), B::Error> {
         self.check_kept_home().await;
-        self.board.enable().await
+        self.tuning_failed = false;
+        self.reply_check = tuning::ReplyCheck::default();
+        // Enabling writes the acceleration register
+        let ramp = tuning::settings().ramp();
+        self.board.enable().await?;
+        self.ramp = ramp;
+        Ok(())
     }
 
     /// After a disable that kept the zero point: whether the drive still
@@ -1321,7 +1877,16 @@ impl<'a, B: Board> MotionController<'a, B> {
         self.input.target_velocity[0] = 0.0;
         // Stopping always may brake as hard as the machine allows, also after
         // a gentler manual move
-        self.input.max_acceleration[0] = self.limits.max_acceleration_mm_s2;
+        self.input.max_acceleration[0] = self.max_acceleration();
+        // Soft turns must not make stopping slower
+        if let Some(target) = &self.target {
+            self.input.max_jerk[0] = self.input.max_jerk[0].max(target.stop_jerk);
+        }
+        // Nor may a slow pattern: its jerk is so small that the rod would first
+        // go on speeding up, and rest only seconds later
+        let (velocity, acceleration) = (self.input.current_velocity[0].abs(), self.input.current_acceleration[0].abs());
+        let firm = 4.0 * velocity / (STOP_SECS * STOP_SECS) + 4.0 * acceleration / STOP_SECS;
+        self.input.max_jerk[0] = self.input.max_jerk[0].max(firm.min(self.limits.max_jerk_mm_s3));
         self.input.minimum_duration = None;
         self.output.time = 0.0;
         self.transition(MotionState::Stopping(reason));
@@ -1423,7 +1988,7 @@ impl<'a, B: Board> MotionController<'a, B> {
     /// Also never above the safety acceleration limit.
     fn fraction_to_acceleration(&self, fraction: Option<f64>) -> f64 {
         let machine = self.limits.max_acceleration_mm_s2;
-        let max = f64::from(safety::limits().acceleration).clamp(0.01, 1.0) * machine;
+        let max = (f64::from(safety::limits().acceleration).clamp(0.01, 1.0) * machine).min(self.max_acceleration());
         fraction.map_or(max, |f| (f * machine).clamp(0.01 * machine, max))
     }
 
@@ -1447,16 +2012,105 @@ impl<'a, B: Board> MotionController<'a, B> {
     }
 
     fn set_motion_target(&mut self, cmd: MotionCommand) {
+        self.command = Some(cmd);
         self.target = Some(self.make_target(cmd));
         self.sync_ruckig();
+    }
+
+    /// Brings the Force of a stroke in progress to the setting step by step.
+    /// Standing still, or while resistance is handled, it applies at once.
+    async fn ease_force(&mut self) {
+        let wanted = f64::from(tracking::settings().output_permille) / 1000.0;
+        if self.force == wanted {
+            return;
+        }
+        let handling = self.suspended() || self.blocked_direction.is_some();
+        let command = self.command.filter(|c| c.torque.is_some());
+        let (Some(command), MotionState::Moving, false) = (command, self.state, handling) else {
+            self.force = wanted;
+            // Less Force also applies to the resistance being handled
+            if handling && let Some(target) = self.target.as_mut() && target.torque.is_some_and(|t| t > wanted) {
+                target.torque = Some(wanted);
+                if let Some(cycle) = self.cycle.as_mut() {
+                    cycle.force = cycle.force.min(wanted);
+                }
+                self.apply_torque().await;
+            }
+            return;
+        };
+        if self.time_us < self.force_step_at {
+            return;
+        }
+        self.force_step_at = self.time_us + tracking::FORCE_STEP_US;
+        self.force = tracking::ease_force(self.force, wanted);
+        self.change_torque_stroke(command).await;
+    }
+
+    /// New limits or a new target for the Torque stroke in progress. Where
+    /// possible planned in the background (see [`Self::follow_target`]):
+    /// planning here holds up the positions sent to the motor.
+    async fn change_torque_stroke(&mut self, cmd: MotionCommand) {
+        if background::available() && self.trajectory_runs() {
+            self.command = Some(cmd);
+            self.target = Some(self.make_target(cmd));
+        } else {
+            self.set_motion_target(cmd);
+        }
+        self.apply_torque().await;
+    }
+
+    /// A planned trajectory is being followed.
+    fn trajectory_runs(&self) -> bool {
+        (self.following || self.output.time > 0.0) && self.input.control_interface == ControlInterface::Position
+    }
+
+    /// Plans the Torque stroke again in the background when its target or
+    /// limits changed. Called before this update's sample.
+    fn follow_target(&mut self, target: &MotionTarget) {
+        let input = &self.input;
+        let moved = input.target_position[0] != target.position;
+        if self.pending.is_some()
+            || !self.trajectory_runs()
+            || !(moved
+                || input.max_velocity[0] != target.velocity
+                || input.max_acceleration[0] > target.acceleration
+                || input.max_jerk[0] > target.jerk)
+        {
+            return;
+        }
+        let (old_a, old_j) = (input.max_acceleration[0], input.max_jerk[0]);
+        // Where the new plan takes over
+        let Some((p, v, a)) = self.state_at_swap() else {
+            if moved {
+                self.sync_ruckig();
+            }
+            return;
+        };
+        // Lower limits need a longer way to stop. Too fast or too close to the
+        // end for them, the stroke keeps the ones it has
+        let speed = v.abs() + a * a / (2.0 * target.jerk);
+        let ramp = target.acceleration / target.jerk;
+        let way = speed * (a.abs() / target.jerk + ramp) + speed * speed / (2.0 * target.acceleration);
+        let room = (target.position - p) * v.signum();
+        let keep = target.needs_braking(v, a) || a.abs() > target.acceleration || way > room;
+        if keep && !moved && input.max_velocity[0] == target.velocity {
+            return;
+        }
+        let limits = if keep {
+            (old_a.max(target.acceleration), old_j.max(target.jerk))
+        } else {
+            (target.acceleration, target.jerk)
+        };
+        if !self.request_background_plan(false, limits) && moved {
+            self.sync_ruckig();
+        }
     }
 
     fn make_target(&self, cmd: MotionCommand) -> MotionTarget {
         // Plan against the same ceiling that is written to the drive. During
         // recovery and its return probe, output can only decrease.
         let torque = cmd.torque.map(|requested| {
-            let cap = f64::from(tracking::settings().output_pct) / 100.0;
-            let output = requested.clamp(0.0, cap);
+            let output = requested.clamp(0.0, self.force);
             if let Some(cycle) = &self.cycle {
                 // A retry may use less, see `apply_torque`
                 output.min(cycle.force)
@@ -1488,7 +2142,15 @@ impl<'a, B: Board> MotionController<'a, B> {
             // softer speed-dependent ramp at low speeds.
             jerk = jerk.min(acceleration * 10.0);
         }
+        let stop_jerk = jerk;
+        // Only for strokes that start from standstill: in the middle of one,
+        // a softer plan would take the rod past a target that came closer.
+        // Manual moves keep following the hand.
+        if self.state == MotionState::Ready && cmd.acceleration.is_none() {
+            jerk = (jerk * tuning::settings().jerk_factor()).max(1.0);
+        }
         MotionTarget {
+            stop_jerk,
             position,
             arrival_velocity: self.arrival_velocity(cmd.arrival_velocity, position, speed, acceleration, jerk),
             min_duration: cmd.min_duration.filter(|d| *d > 0.0),
@@ -1642,14 +2304,14 @@ impl<'a, B: Board> MotionController<'a, B> {
         self.channels
             .motion_state
             .publish_sample(crate::state::MotionSample {
-                timestamp_us: self.updates * self.update_interval_us,
+                timestamp_us: self.time_us,
                 phase: self.phase(),
                 position_mm: self.commanded_mm,
                 velocity_mm_s,
                 acceleration_mm_s2,
                 target_mm: self.recovery.as_ref().map_or(target_mm, |r| r.goal),
                 wall_us: embassy_time::Instant::now().as_micros(),
-                busy_us: self.last_update_us,
+                busy_us: self.busy_us,
                 feedback: self.feedback,
             });
     }
@@ -1664,6 +2326,7 @@ impl<'a, B: Board> MotionController<'a, B> {
         }
         // A motor switched off (or homed) may come back with its default torque
         if matches!(new_state, MotionState::Disabled | MotionState::PostHome) {
+            self.follower.lose();
             self.applied_torque = None;
         }
         if matches!(new_state, MotionState::Disabled | MotionState::PostHome | MotionState::Ready) {
@@ -1674,6 +2337,7 @@ impl<'a, B: Board> MotionController<'a, B> {
             self.limit = None;
         }
         if new_state == MotionState::Disabled {
+            self.held_move = None;
             self.recovery = None;
             self.cycle = None;
             self.blocked_direction = None;

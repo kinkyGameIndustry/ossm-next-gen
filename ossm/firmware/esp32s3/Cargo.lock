@@ -108,6 +108,7 @@ name = "ble-remote"
 version = "0.1.0"
 dependencies = [
  "bt-hci",
+ "crc",
  "embassy-executor",
  "embassy-futures",
  "embassy-sync 0.7.2",
@@ -1198,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "esp32s3"
-version = "2.4.1"
+version = "2.7.7"
 dependencies = [
  "ble-remote",
  "crc",
@@ -1715,14 +1716,18 @@ name = "ossm-m5-remote"
 version = "0.1.0"
 dependencies = [
  "embassy-executor",
+ "embassy-futures",
  "embassy-sync 0.7.2",
  "embassy-time",
  "esp-radio",
+ "heapless 0.9.2",
+ "hmac",
  "log",
  "modes",
  "ossm-core",
  "pattern-engine",
  "portable-atomic",
+ "sha2",
  "static_cell",
  "zerocopy",
 ]
@@ -2504,6 +2509,7 @@ dependencies = [
  "log",
  "modes",
  "ossm-core",
+ "p256",
  "pattern-engine",
  "sha1",
  "sha2",

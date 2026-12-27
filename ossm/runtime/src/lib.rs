@@ -28,10 +28,17 @@ pub use modes::{
 
 pub mod platform;
 
+/// What the machine reports to remotes and apps, see [`modes::machine`].
+pub use modes::machine;
+/// Apps with a key of their own, see [`modes::access`].
+pub use modes::access;
+
 /// Whether the machine is homed (calibrated), and how homing went.
 pub use ossm_core::homing;
 /// Per-machine safety limits, see [`ossm_core::safety`].
 pub use ossm_core::safety;
+/// How smoothly the motor runs, see [`ossm_core::tuning`].
+pub use ossm_core::tuning;
 /// Plans manual moves outside the motion loop (see `ossm_core::background`).
 pub use ossm_core::background;
 

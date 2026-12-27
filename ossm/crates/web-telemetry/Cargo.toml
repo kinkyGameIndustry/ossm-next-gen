@@ -23,6 +23,15 @@ chacha20poly1305 = { version = "0.10.1", default-features = false }
 hmac = { version = "0.12.1", default-features = false }
 sha2 = { version = "0.10.8", default-features = false }
 hkdf = { version = "0.12.4", default-features = false }
+# The version trouble-host (Bluetooth) uses too
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "ecdh"] }
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+embassy-time = { version = "0.5", features = ["mock-driver", "generic-queue-32"] }
+embassy-net-driver = "0.2"
+sim-board = { path = "../../boards/sim-board" }
+sim-motor = { path = "../../drivers/sim-motor" }
 
 [build-dependencies]
 flate2 = "1"

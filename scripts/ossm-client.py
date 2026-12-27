@@ -113,6 +113,7 @@ async def main() -> None:
 
     last_print = 0.0
     last_settings = None
+    last_machine = None
     image = b""
     announced = False
     while True:
@@ -131,6 +132,8 @@ async def main() -> None:
         if m["type"] == "hello":
             print(f"Connected. Range {m['minPosition']}-{m['maxPosition']} mm, {m['rateHz']} samples/s, "
                   f"{len(m['patterns'])} patterns")
+            if "device" in m:  # docs/device-link.md; missing in older firmware
+                print(f"Machine {m['device']['name']} ({m['device']['id']})")
             if "firmware" in m:
                 print(f"Firmware {m['firmware']}")
             if args.code:
@@ -169,6 +172,13 @@ async def main() -> None:
             print(f"status: motor {m['motor']}, calibration {m['homing']} "
                   f"({m['homingCount']}x, last {m['homingMs']} ms), fault {m['fault']}, "
                   f"torque {m['torque']:.0%}, clients {m['clients']}, control {m['control']}")
+        elif m["type"] == "machine":
+            # Repeated every second: an app shows "unknown" when the last one is older than 3 s
+            current = {k: v for k, v in m.items() if k != "seq"}
+            if current != last_machine:
+                last_machine = current
+                print(f"machine: {m['state']}{', moving' if m['moving'] else ''}, fault {m['fault']}, "
+                      f"operated by {m['operator']}{' (you)' if m['you'] else ''}")
         elif m["type"] == "state":
             if m == last_settings:  # re-sent every second
                 continue

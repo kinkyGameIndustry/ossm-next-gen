@@ -65,7 +65,11 @@ pub(crate) fn control_code() -> String<8> {
 
 /// Length of the access key as text (base64url, 32 bytes).
 pub const ACCESS_KEY_LENGTH: usize = 43;
-static ACCESS_KEY: Mutex<CriticalSectionRawMutex, RefCell<String<ACCESS_KEY_LENGTH>>> =
+/// Room for the key's characteristic. trouble-host 0.5.1 keeps the old length
+/// (at first 0) when a value fills its characteristic exactly, so a key in a
+/// characteristic of its own length always read as empty.
+pub(crate) const ACCESS_KEY_ROOM: usize = ACCESS_KEY_LENGTH + 1;
+static ACCESS_KEY: Mutex<CriticalSectionRawMutex, RefCell<String<ACCESS_KEY_ROOM>>> =
     Mutex::new(RefCell::new(String::new()));
 
 /// The key every WebSocket client needs, readable by paired remotes only
@@ -78,7 +82,7 @@ pub fn set_access_key(key: &str) {
     });
 }
 
-pub(crate) fn access_key() -> String<ACCESS_KEY_LENGTH> {
+pub(crate) fn access_key() -> String<ACCESS_KEY_ROOM> {
     ACCESS_KEY.lock(|cell| cell.borrow().clone())
 }
 

@@ -174,8 +174,9 @@ pub fn result(command: u8, strings: &[&str]) -> Vec<u8, MAX_RESULT_LENGTH> {
     let _ = out.push(0);
     for text in strings {
         let bytes = text.as_bytes();
-        // Room for its length byte and the checksum
-        if bytes.len() > 255 || out.len() + 1 + bytes.len() + 1 > MAX_RESULT_LENGTH {
+        // Room for its length byte and the checksum. A result never fills its
+        // characteristic exactly, see `provisioning::ACCESS_KEY_ROOM`
+        if bytes.len() > 255 || out.len() + 1 + bytes.len() + 1 >= MAX_RESULT_LENGTH {
             break;
         }
         let _ = out.push(bytes.len() as u8);
@@ -310,17 +311,17 @@ mod tests {
 
     #[test]
     fn results_are_length_prefixed_strings_with_a_checksum() {
-        let out = provisioned_result("http://10.0.1.230/");
+        let out = provisioned_result("http://192.168.1.50/");
         assert_eq!(out[0], 0x01);
         assert_eq!(out[1] as usize, out.len() - 3);
-        assert_eq!(out[2] as usize, "http://10.0.1.230/".len());
-        assert_eq!(&out[3..out.len() - 1], b"http://10.0.1.230/");
+        assert_eq!(out[2] as usize, "http://192.168.1.50/".len());
+        assert_eq!(&out[3..out.len() - 1], b"http://192.168.1.50/");
         assert_eq!(out[out.len() - 1], checksum(&out[..out.len() - 1]));
     }
 
     #[test]
     fn the_state_follows_the_wifi() {
-        assert_eq!(state_for("home:10.0.1.230", false), STATE_PROVISIONED);
+        assert_eq!(state_for("home:192.168.1.50", false), STATE_PROVISIONED);
         assert_eq!(state_for("home:unavailable", true), STATE_AUTHORIZED);
         assert_eq!(state_for("direct", false), STATE_AUTHORIZATION_REQUIRED);
         assert_eq!(ip_from_status("home:connecting"), None);

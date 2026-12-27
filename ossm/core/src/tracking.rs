@@ -3,7 +3,8 @@
 //!
 //! Only the Torque pattern (moves with an explicit output fraction) is
 //! supervised. A resistance event is a position error of at least
-//! [`Settings::error_mm`] after which the drive makes no progress for
+//! [`Settings::error_mm`] on top of what a free rod trails by moving (see
+//! `follow`), after which the drive makes no progress for
 //! [`Settings::detect_ms`]. Each event starts a cycle:
 //!
 //! 1. **Give way**: move [`Settings::give_mm`] against the direction of travel.
@@ -19,25 +20,45 @@ use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::signal::Signal;
 use num_traits::float::Float;
 
+/// Motor output (‰) of Force 1% and 100%. Less does not move the rod of a
+/// 57AIM reliably, and more is of no use.
+pub const FORCE_MIN_PERMILLE: u16 = 120;
+pub const FORCE_MAX_PERMILLE: u16 = 500;
+
+/// The motor output (‰) of a Force of 1–100%.
+pub fn force_to_output(pct: u16) -> u16 {
+    let above = u32::from(pct.clamp(1, 100) - 1);
+    let range = u32::from(FORCE_MAX_PERMILLE - FORCE_MIN_PERMILLE);
+    FORCE_MIN_PERMILLE + ((above * range + 49) / 99) as u16
+}
+
+/// The Force (1–100%) of a motor output (‰).
+pub fn output_to_force(permille: u16) -> u16 {
+    let above = u32::from(permille.clamp(FORCE_MIN_PERMILLE, FORCE_MAX_PERMILLE) - FORCE_MIN_PERMILLE);
+    let range = u32::from(FORCE_MAX_PERMILLE - FORCE_MIN_PERMILLE);
+    1 + ((above * 99 + range / 2) / range) as u16
+}
+
 /// Torque tuning, expressed as fractions of machine limits. Scale
 /// acceleration with available output and speed with its square root so
-/// v²/(2a) stays roughly constant. This is not a measured force model: at
-/// full output the 57AIM can accelerate the rod several times faster than
-/// the 40% acceleration ceiling.
+/// v²/(2a) stays roughly constant. This is not a force model, but measured on
+/// a 57AIM: with these ceilings a free rod follows every pattern at full speed
+/// as well at 20% output as at 100%. At 10% friction already holds it at
+/// 50 mm/s.
 pub(crate) fn motion_caps(output: f64) -> (f64, f64) {
     // Match whole slider percentages even after a round trip through f32.
     let speed_pct = Float::floor(100.0 * Float::sqrt(output) + 1e-5);
     (speed_pct / 100.0, 0.40 * output)
 }
 
-/// Updates of commanded positions a measured position may lag behind
-/// without counting as a following error. The drive reports where it was a
-/// Modbus round trip ago and its own loop trails the command, so at speed
-/// the measured position trails by a distance that grows with speed.
-pub(crate) const LAG_UPDATES: usize = 5;
+/// Time (µs) of commanded positions that an answer of the drive may repeat,
+/// and that a drive of which the gains are not known may lag behind.
+const LAG_US: u64 = 50_000;
+/// That time in updates, at the highest rate (250 Hz) rounded up.
+const LAG_UPDATES: usize = 13;
 
-/// The last commanded positions, to measure the following error against
-/// the nearest of them instead of only the newest.
+/// The last commanded positions, to tell a measured position in the drive's
+/// answers from a repeated command.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Trail {
     commands: [f64; LAG_UPDATES],
@@ -58,11 +79,17 @@ impl Trail {
         self.next = (self.next + 1) % LAG_UPDATES;
     }
 
+    /// The commands of the last 50 ms, newest first.
+    pub fn recent(&self, interval_us: u64) -> impl Iterator<Item = f64> + '_ {
+        let count = LAG_US.div_ceil(interval_us.max(1)).clamp(1, LAG_UPDATES as u64) as usize;
+        (1..=count).map(|i| self.commands[(self.next + LAG_UPDATES - i) % LAG_UPDATES])
+    }
+
     /// Commanded minus measured, zero while the measured position lies
     /// within the recent commands.
-    pub fn error(&self, actual: f64) -> f64 {
-        let lo = self.commands.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = self.commands.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    pub fn error(&self, actual: f64, interval_us: u64) -> f64 {
+        let lo = self.recent(interval_us).fold(f64::INFINITY, f64::min);
+        let hi = self.recent(interval_us).fold(f64::NEG_INFINITY, f64::max);
         actual.clamp(lo, hi) - actual
     }
 }
@@ -124,8 +151,9 @@ pub const SHORTER_MARGIN_MM: f64 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    /// Motor output ceiling for Torque (5–100%).
-    pub output_pct: u16,
+    /// Motor output ceiling for Torque (50–1000 ‰). Clients set it as a Force
+    /// from 1 to 100%, see [`force_to_output`].
+    pub output_permille: u16,
     /// Acceleration while giving way, retrying and recovering (50–300 mm/s²).
     pub acceleration_mm_s2: u16,
     /// Position error that starts supervision (2–10 mm).
@@ -152,7 +180,7 @@ pub struct Settings {
 impl Settings {
     /// The "Balanced" profile of the viewer.
     pub const DEFAULT: Self = Self {
-        output_pct: 100,
+        output_permille: FORCE_MAX_PERMILLE,
         acceleration_mm_s2: 100,
         error_mm: 6,
         give_mm: 12,
@@ -167,7 +195,7 @@ impl Settings {
     };
 
     pub fn valid(self) -> bool {
-        (5..=100).contains(&self.output_pct)
+        (50..=1000).contains(&self.output_permille)
             && (50..=300).contains(&self.acceleration_mm_s2)
             && (2..=10).contains(&self.error_mm)
             && self.give_mm <= 40
@@ -184,7 +212,7 @@ impl Settings {
 /// Some of the settings. Fields left `None` keep their current value.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Update {
-    pub output_pct: Option<u16>,
+    pub output_permille: Option<u16>,
     pub acceleration_mm_s2: Option<u16>,
     pub error_mm: Option<u16>,
     pub give_mm: Option<u16>,
@@ -205,7 +233,7 @@ impl Update {
 
     pub fn apply(&self, mut settings: Settings) -> Settings {
         let s = &mut settings;
-        s.output_pct = self.output_pct.unwrap_or(s.output_pct);
+        s.output_permille = self.output_permille.unwrap_or(s.output_permille);
         s.acceleration_mm_s2 = self.acceleration_mm_s2.unwrap_or(s.acceleration_mm_s2);
         s.error_mm = self.error_mm.unwrap_or(s.error_mm);
         s.give_mm = self.give_mm.unwrap_or(s.give_mm);
@@ -231,7 +259,7 @@ pub fn settings() -> Settings {
 }
 
 /// Torque on or off, for every pattern. On, each move gets the output
-/// ceiling (`output_pct`) and handles resistance with these settings.
+/// ceiling (`output_permille`) and handles resistance with these settings.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Raised when Torque is switched, so a running pattern starts over with it
 static TOGGLED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -385,6 +413,24 @@ impl Limit {
     }
 }
 
+/// Blocked this many times in a row while giving way too, there is no free
+/// direction: the motor switches off.
+pub(crate) const MAX_STUCK: u8 = 3;
+
+/// A new Force reaches a stroke in progress in steps, so neither the push nor
+/// the speed that goes with it changes at once. Less Force goes faster.
+pub(crate) const FORCE_STEP_US: u64 = 100_000;
+/// Largest step, relative to the Force now: the speed limit goes with the
+/// square root of Force, so this changes it by at most a fifth.
+const FORCE_STEP_UP: f64 = 0.25;
+const FORCE_STEP_DOWN: f64 = 0.35;
+
+/// The next step from output `now` to `wanted`.
+pub(crate) fn ease_force(now: f64, wanted: f64) -> f64 {
+    let now = now.max(0.01);
+    wanted.clamp(now * (1.0 - FORCE_STEP_DOWN), now * (1.0 + FORCE_STEP_UP))
+}
+
 /// What to do once the drive is blocked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Reaction {
@@ -416,6 +462,8 @@ pub(crate) struct Cycle {
     pub hold_mm: f64,
     /// When the current phase started (µs).
     pub since_us: u64,
+    /// Times in a row that giving way was blocked too.
+    pub stuck: u8,
 }
 
 impl Cycle {
@@ -430,6 +478,7 @@ impl Cycle {
             scale: 1.0,
             hold_mm: position,
             since_us: now,
+            stuck: 0,
         }
     }
 
@@ -470,6 +519,9 @@ impl Cycle {
 pub struct Feedback {
     pub position_mm: f64,
     pub error_mm: f64,
+    /// From 0 (moves freely) to 1 (Torque reacts), without the distance the
+    /// rod trails by moving.
+    pub resistance: f32,
     pub current_a: Option<f32>,
     pub recovering: bool,
 }
@@ -595,6 +647,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn force_covers_the_useful_outputs() {
+        assert_eq!((force_to_output(1), force_to_output(100)), (120, 500));
+        for pct in 1..=100 {
+            assert_eq!(output_to_force(force_to_output(pct)), pct);
+            assert!(pct == 1 || force_to_output(pct) > force_to_output(pct - 1));
+        }
+        assert_eq!((output_to_force(50), output_to_force(180), output_to_force(1000)), (1, 17, 100));
+    }
+
+    #[test]
     fn torque_caps_scale_with_output() {
         let cases = [(0, 0), (5, 22), (10, 31), (25, 50), (40, 63), (50, 70), (75, 86), (100, 100)];
         for (pct, speed) in cases {
@@ -613,27 +675,27 @@ mod tests {
     #[test]
     fn trail_tolerates_lag_but_not_a_block() {
         let mut t = Trail::new(50.0);
-        assert_eq!(t.error(50.0), 0.0);
+        assert_eq!(t.error(50.0, 10_000), 0.0);
         // Moving up 4 mm per update, the drive reports two updates late
         for i in 1..=20 {
             t.push(50.0 + 4.0 * f64::from(i));
             let actual = 50.0 + 4.0 * f64::from((i - 2).max(0));
-            assert_eq!(t.error(actual), 0.0, "update {i}");
+            assert_eq!(t.error(actual, 10_000), 0.0, "update {i}");
         }
         assert_eq!(t.newest(), 130.0);
         // Blocked at 120 mm: the error grows once every recent command passed it
         let mut errors = [0.0; 6];
         for (i, e) in errors.iter_mut().enumerate() {
             t.push(134.0 + 4.0 * i as f64);
-            *e = t.error(120.0);
+            *e = t.error(120.0, 10_000);
         }
         assert_eq!(errors, [0.0, 2.0, 6.0, 10.0, 14.0, 18.0]);
         // Behind going down is a negative error
         let mut t = Trail::new(100.0);
         for i in 1..=10 { t.push(100.0 - 3.0 * f64::from(i)); }
-        assert_eq!(t.error(80.0), 0.0);
-        assert_eq!(t.error(90.0), -8.0);
-        assert_eq!(t.error(60.0), 10.0);
+        assert_eq!(t.error(80.0, 10_000), 0.0);
+        assert_eq!(t.error(90.0, 10_000), -8.0);
+        assert_eq!(t.error(60.0, 10_000), 10.0);
     }
 
     #[test]
@@ -730,7 +792,7 @@ mod tests {
         assert_eq!((s.give_mm, s.hold_ms, s.attempts), (12, 1000, 3));
         assert_eq!((s.give_speed_mm_s, s.retry_speed_mm_s), (60, 25));
         assert_eq!((s.retry_force, s.after, s.creep_mm, s.detect_ms), (RetryForce::Same, After::Shorter, 0, 300));
-        assert_eq!((s.output_pct, s.acceleration_mm_s2, s.error_mm), (100, 100, 6));
+        assert_eq!((s.output_permille, s.acceleration_mm_s2, s.error_mm), (500, 100, 6));
     }
 
     #[test]
@@ -757,7 +819,7 @@ mod tests {
         assert!(!ok(|s| s.creep_mm = 11));
         assert!(!ok(|s| s.detect_ms = 99));
         assert!(!ok(|s| s.detect_ms = 1001));
-        assert!(!ok(|s| s.output_pct = 4));
+        assert!(!ok(|s| s.output_permille = 49));
         assert!(!ok(|s| s.error_mm = 11));
         assert!(!ok(|s| s.acceleration_mm_s2 = 301));
     }

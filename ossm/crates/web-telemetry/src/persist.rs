@@ -15,6 +15,7 @@ use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use log::{info, warn};
+use modes::access::{AppName, PairedApp};
 use modes::{ModeKey, OssmMode};
 use ossm::safety::SafetyLimits;
 use ossm::{MotionObserver, MotionPhase};
@@ -30,6 +31,12 @@ use crate::presets::{self, SLOTS, SaveSnapshot, Snapshot};
 pub struct Storage {
     pub save_limits: Option<SaveLimits>,
     pub save_snapshot: Option<SaveSnapshot>,
+    /// The apps with a key of their own, all of them
+    pub save_apps: Option<SaveApps>,
+    /// The name the user gave the machine
+    pub save_name: Option<SaveName>,
+    /// Motor tuning. It is read back by the platform, before the motion starts
+    pub save_tuning: Option<SaveTuning>,
     /// The stored presets, read at start
     pub presets: [Option<Snapshot>; SLOTS],
     /// The stored last settings, read at start
@@ -38,13 +45,22 @@ pub struct Storage {
 
 impl Storage {
     /// Nothing stored, nothing kept.
-    pub const NONE: Self = Self { save_limits: None, save_snapshot: None, presets: [None; SLOTS], last: None };
+    pub const NONE: Self = Self { save_limits: None, save_snapshot: None, save_apps: None, save_name: None, save_tuning: None, presets: [None; SLOTS], last: None };
 }
 
 static STORAGE: Mutex<CriticalSectionRawMutex, Cell<Storage>> = Mutex::new(Cell::new(Storage::NONE));
-/// Bit 0: limits; bits 1..=SLOTS: presets
+/// Stores the motor tuning, so it applies again after a restart.
+pub type SaveTuning = fn(&ossm::tuning::Saved) -> Result<(), &'static str>;
+/// Stores the machine's name, `None` when it has none of its own.
+pub type SaveName = fn(Option<AppName>) -> Result<(), &'static str>;
+/// Stores the paired apps.
+pub type SaveApps = fn(&[PairedApp]) -> Result<(), &'static str>;
+
+/// Bit 0: limits; bits 1..=SLOTS: presets; bit 7: motor tuning
 static DIRTY: AtomicU8 = AtomicU8::new(0);
 const LIMITS: u8 = 1;
+const TUNING: u8 = 1 << 7;
+const _: () = assert!(SLOTS < 7);
 const fn preset_bit(slot: usize) -> u8 {
     1 << (slot + 1)
 }
@@ -62,6 +78,7 @@ pub(crate) fn init(storage: Storage) {
     presets::init(storage.presets);
     if let Some(last) = storage.last {
         LAST_PATTERN.store(last.pattern, Ordering::Relaxed);
+        modes::machine::shared().choose_pattern(usize::from(last.pattern));
         // Before the first move; the pattern state follows once the mode runs
         ossm::tracking::configure(last.tracking);
         ossm::tracking::set_enabled(last.torque);
@@ -111,6 +128,18 @@ pub(crate) fn preset(slot: usize, still: bool) -> Result<(), &'static str> {
     }
 }
 
+/// Stores the motor tuning now when the machine stands still, else once it does.
+pub(crate) fn tuning(saved: &ossm::tuning::Saved, still: bool) -> Result<(), &'static str> {
+    let Some(save) = storage().save_tuning else { return Ok(()) };
+    if still {
+        DIRTY.fetch_and(!TUNING, Ordering::Relaxed);
+        save(saved)
+    } else {
+        mark(TUNING);
+        Ok(())
+    }
+}
+
 fn mark(bits: u8) {
     DIRTY.fetch_or(bits, Ordering::Relaxed);
     WAKE.signal(());
@@ -120,6 +149,10 @@ fn mark(bits: u8) {
 /// storing what changes.
 #[embassy_executor::task]
 pub(crate) async fn persist_task(motion: MotionObserver, remote: &'static WebRemote) {
+    run(motion, remote).await
+}
+
+pub(crate) async fn run(motion: MotionObserver, remote: &'static WebRemote) {
     let mut stored_last = storage().last;
     if let Some(last) = stored_last {
         restore(&last, remote).await;
@@ -146,6 +179,19 @@ pub(crate) async fn persist_task(motion: MotionObserver, remote: &'static WebRem
         {
             warn!("Could not store the safety limits: {}", reason);
         }
+        if dirty & TUNING != 0
+            && let (Some(save), Some(saved)) = (storage.save_tuning, ossm::tuning::saved())
+            && let Err(reason) = save(&saved)
+        {
+            warn!("Could not store the motor tuning: {}", reason);
+        }
+        if let Some(name) = modes::machine::shared().name_to_store()
+            && let Some(save) = storage.save_name
+            && let Err(reason) = save(name)
+        {
+            warn!("Could not store the name: {}", reason);
+        }
+        store_apps(&storage);
         let Some(save) = storage.save_snapshot else { continue };
         let presets = presets::all();
         for (slot, preset) in presets.iter().enumerate() {
@@ -177,6 +223,20 @@ pub(crate) async fn persist_task(motion: MotionObserver, remote: &'static WebRem
             _ => seen = Some((current, Instant::now())),
         }
     }
+}
+
+/// Stores the paired apps when they changed: an app hears that it is allowed
+/// after this.
+fn store_apps(storage: &Storage) {
+    let access = &modes::machine::shared().access;
+    let Some((apps, version)) = access.to_store() else { return };
+    match storage.save_apps.map_or(Ok(()), |save| save(&apps)) {
+        Ok(()) => info!("Stored {} paired apps", apps.len()),
+        // They work until the next restart. Not again and again: each try
+        // holds up the motion
+        Err(reason) => warn!("Could not store the paired apps: {}", reason),
+    }
+    access.stored(version);
 }
 
 /// Depth, stroke and sensation of the last settings, once the pattern mode

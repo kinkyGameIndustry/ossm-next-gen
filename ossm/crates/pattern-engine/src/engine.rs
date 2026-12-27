@@ -9,7 +9,8 @@ use crate::observer::PatternObserver;
 use crate::runner::PatternRunner;
 use crate::sender::PatternSender;
 
-pub(crate) type EventChannel = Channel<CriticalSectionRawMutex, PatternEvent, 4>;
+pub(crate) const EVENT_QUEUE_DEPTH: usize = 4;
+pub(crate) type EventChannel = Channel<CriticalSectionRawMutex, PatternEvent, EVENT_QUEUE_DEPTH>;
 
 /// Lifecycle phase of the pattern engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

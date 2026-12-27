@@ -118,7 +118,8 @@ pub enum Rejected {
     /// The active mode does not take this kind of request, or the
     /// requested mode is not registered.
     NotAccepted,
-    /// Another switch was requested before this one took effect.
+    /// Another switch was requested before this one took effect, or a stop
+    /// came while this request waited for its turn.
     Superseded,
     /// The supervisor did not reach the requested mode in time.
     TimedOut,
@@ -184,7 +185,11 @@ impl Inputs {
         }
         let slot = K::slot(self);
         match message {
-            Message::Event(event) => slot.push(source, event).await,
+            Message::Event(event) => {
+                if !slot.push(source, event).await {
+                    return Err(Rejected::Superseded);
+                }
+            }
             Message::Update(update) => slot.update(update).map_err(|_| Rejected::Invalid)?,
         }
         Ok(())
@@ -248,7 +253,8 @@ where
     /// Deliver a request to the active mode.
     ///
     /// Updates are merged straight into the kind's state and never wait.
-    /// Events wait only if the active mode has fallen behind on them.
+    /// Events wait only if the active mode has fallen behind on them; a pause
+    /// or stop never waits.
     pub async fn send(&self, request: impl Into<Request>) -> Result<(), Rejected> {
         let request = request.into();
         if !self.scope.sends.contains(request.kind()) {
@@ -258,7 +264,7 @@ where
         match request {
             Request::Pattern(Message::Event(PatternAction::Move(x) | PatternAction::ManualAcceleration(x)))
                 if !x.is_finite() => Err(Rejected::Invalid),
-            Request::Pattern(Message::Event(PatternAction::Playback(PatternEvent::Play(idx))))
+            Request::Pattern(Message::Event(PatternAction::Playback(PatternEvent::Play(idx) | PatternEvent::Select(idx))))
                 if idx >= pattern_engine::pattern_list().len() => Err(Rejected::Invalid),
             Request::Pattern(message) => inputs.deliver(self.id, message).await,
         }
@@ -317,6 +323,12 @@ where
             engine: patterns.phase(),
             pattern: patterns.state(),
         }
+    }
+
+    /// The settings with every accepted update in them. [`status`](Self::status)
+    /// has them once the active mode took them over, a moment later.
+    pub fn settings(&self) -> PatternState {
+        self.supervisor.inputs.slots.pattern.state()
     }
 
     /// Subscribe to pattern engine phase transitions, as a cue to re-read

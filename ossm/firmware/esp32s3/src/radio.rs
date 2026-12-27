@@ -6,10 +6,8 @@ use esp_hal::peripherals::{BT, WIFI};
 use esp_radio::ble::controller::BleConnector;
 use esp_radio::esp_now::{EspNowManager, EspNowSender};
 use log::info;
-#[cfg(feature = "websocket")]
 use esp_hal::rng::Rng;
 use ossm::motion::MotionLimits;
-#[cfg(feature = "websocket")]
 use ossm::motion::MotionObserver;
 use ossm::OssmMode;
 use ossm::platform::RemoteHandle;
@@ -22,7 +20,7 @@ use crate::mk_static;
 pub struct Telemetry {
     pub remote: RemoteHandle<OssmMode>,
     pub motion: MotionObserver,
-    pub mode: ble_remote::provisioning::WifiMode,
+    pub wifi: ble_remote::wifi_plan::Plan,
     pub store: Option<crate::wifi_store::WifiStore>,
     /// The stored WebSocket access key
     pub key: Option<web_telemetry::AccessKey>,
@@ -31,12 +29,14 @@ pub struct Telemetry {
     pub update_interval_secs: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     spawner: &Spawner,
     wifi: WIFI<'static>,
     bt: BT<'static>,
     radr: RemoteHandle<OssmMode>,
     m5: RemoteHandle<OssmMode>,
+    motion: MotionObserver,
     limits: &MotionLimits,
     #[cfg(feature = "websocket")] telemetry: Option<Telemetry>,
 ) {
@@ -57,6 +57,9 @@ pub fn start(
         .unwrap();
     wifi_controller.start().unwrap();
 
+    // The radio feeds the random number generator, so it differs at every start
+    ossm::machine::shared().identify(esp_hal::efuse::Efuse::mac_address(), Rng::new().random());
+
     let esp_now = interfaces.esp_now;
     info!("ESP-NOW version {}", esp_now.version().unwrap());
 
@@ -71,11 +74,12 @@ pub fn start(
     // share the radio, and with Bluetooth on the websocket's mouse targets
     // arrived about twice as unevenly (median 190 ms apart instead of 100),
     // which made mouse control stutter. Without WiFi, Bluetooth is how a remote
-    // or Home Assistant sets it up.
+    // or Home Assistant sets it up. Bluetooth is not started next to a working
+    // home WiFi either: for new settings the machine restarts into the setup.
     #[cfg(feature = "websocket")]
     let wifi_configured = telemetry
         .as_ref()
-        .is_some_and(|t| matches!(t.mode, ble_remote::provisioning::WifiMode::Home { .. }));
+        .is_some_and(|t| t.wifi.wants_wifi());
     #[cfg(not(feature = "websocket"))]
     let wifi_configured = false;
 
@@ -87,7 +91,7 @@ pub fn start(
                 controller: wifi_controller,
                 sta: interfaces.sta,
                 esp_now: manager,
-                mode: telemetry.mode,
+                plan: telemetry.wifi,
                 store: telemetry.store,
                 key: telemetry.key,
                 code: telemetry.code,
@@ -108,7 +112,7 @@ pub fn start(
     if option_env!("OSSM_DEBUG_NO_ESPNOW").is_some() {
         log::warn!("DEBUG: ESP-NOW remote not started");
     } else {
-        ossm_m5_remote::start(spawner, manager, sender, receiver, m5, remote_config);
+        ossm_m5_remote::start(spawner, manager, sender, receiver, m5, motion, remote_config);
     }
     if option_env!("OSSM_DEBUG_NO_BLE").is_some() {
         log::warn!("DEBUG: Bluetooth not started");
@@ -122,7 +126,7 @@ pub fn start(
     start_bluetooth(spawner, radio, bt, radr);
 }
 
-/// Set by the network when the home WiFi is unreachable: Bluetooth is started
+/// Set by the network when it does not use the home WiFi: Bluetooth is started
 /// (once; it then stays on until the next restart).
 pub static BLUETOOTH_NEEDED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -134,7 +138,7 @@ async fn bluetooth_when_needed(
     radr: RemoteHandle<OssmMode>,
 ) {
     BLUETOOTH_NEEDED.wait().await;
-    info!("Starting Bluetooth: the home WiFi is unreachable");
+    info!("Starting Bluetooth: not on the home WiFi");
     start_bluetooth(&spawner, radio, bt, radr);
 }
 
@@ -154,6 +158,7 @@ fn start_bluetooth(
     let connector =
         BleConnector::new(radio, bt, Default::default()).expect("Could not create BleConnector");
     BLUETOOTH_ON.store(true, core::sync::atomic::Ordering::Release);
+    ossm::machine::shared().update_link(|link| link.bluetooth = true);
 
     let mac = esp_hal::efuse::Efuse::mac_address();
     #[cfg(not(feature = "websocket"))]

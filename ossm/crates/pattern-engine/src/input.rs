@@ -95,6 +95,9 @@ impl PatternUpdate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternEvent {
     Play(usize),
+    /// Change over to this pattern if one plays now. Unlike `Play` it never
+    /// starts or resumes the machine, also not when a stop came just before.
+    Select(usize),
     Pause,
     Resume,
     Stop,

@@ -5,15 +5,19 @@
 //! 2. `OSSM_WIFI_SSID` / `OSSM_WIFI_PASSWORD` at build time
 //! 3. otherwise direct: no WiFi, ESP-NOW on the default channel
 //!
-//! Remotes may change it for [`PROVISIONING_WINDOW`] after boot, while the
-//! machine is not moving.
+//! Remotes may change it while the machine is not moving, for
+//! [`PROVISIONING_WINDOW`] after boot and whenever it is not on the home WiFi.
+//! New settings are a trial: `ble_remote::wifi_plan` decides what comes next,
+//! and the tasks here carry it out.
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use ble_remote::provisioning::{self, WifiMode};
+use ble_remote::wifi_plan::{Doing, Next, Plan};
+use ble_remote::wifi_record::{Network as KnownNetwork, WifiChoice};
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::{DhcpConfig, Runner, Stack, StackResources};
 use embassy_time::{Duration, Instant, TimeoutError, Timer, with_timeout};
 use esp_hal::rng::{Rng, Trng};
@@ -27,6 +31,8 @@ use heapless::String;
 use log::{error, info, warn};
 use ossm::motion::{MotionObserver, MotionPhase};
 use ossm::OssmMode;
+use ossm::access::{AppName, PairedApp};
+use ossm::machine::{self, LinkRequest};
 use ossm::platform::RemoteHandle;
 use web_telemetry::{AccessKey, MachineInfo, Security, presets::Snapshot};
 
@@ -50,6 +56,17 @@ const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the scan for the home WiFi may take.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long new settings may take until the machine has an address.
+const TRIAL_TIMEOUT: Duration = Duration::from_secs(40);
+/// The network refuses, e.g. because of a wrong password: no use in going on
+const TRIAL_ATTEMPTS: u32 = 3;
+/// How long a failed trial is reported before going back
+const TRIAL_REPORT: Duration = Duration::from_secs(3);
+/// How long the setup waits for (other) settings
+const SETUP_TIMEOUT: Duration = Duration::from_secs(180);
+/// Time for the answer to a remote, before the channel changes
+const REQUEST_DELAY: Duration = Duration::from_millis(400);
+
 /// Sockets for the telemetry server plus one for DHCP.
 const SOCKETS: usize = web_telemetry::SOCKETS + 1;
 
@@ -65,9 +82,12 @@ const MODE_UNAVAILABLE: u8 = 2;
 static SETUP_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// The home WiFi settings came from a remote (Improv or the OSSM service)
-/// this run: once on that network, restart without Bluetooth, see
+/// this run, or a remote chose it again: once on that network, restart without Bluetooth, see
 /// [`restart_after_setup_task`].
 static REMOTE_SETUP: AtomicBool = AtomicBool::new(false);
+/// New settings are tried: [`status_task`] leaves the reporting to
+/// [`connection_task`], which stores them first.
+static TRIAL: AtomicBool = AtomicBool::new(false);
 /// WiFi settings from a remote wait to be stored (not while moving).
 static SETTINGS_UNSAVED: AtomicBool = AtomicBool::new(false);
 static RESTART_AFTER_SETUP: embassy_sync::signal::Signal<
@@ -81,11 +101,11 @@ fn home_mode() -> bool {
     MODE.load(Ordering::Acquire) == MODE_HOME
 }
 
-/// The mode to start in.
-pub fn initial_mode(store: Option<&mut WifiStore>) -> WifiMode {
-    if let Some(mode) = store.and_then(|store| store.load()) {
+/// The stored choice, or else the one from the build.
+pub fn initial_choice(store: Option<&mut WifiStore>) -> WifiChoice {
+    if let Some(choice) = store.and_then(|store| store.load()) {
         info!("Using the WiFi settings from a remote");
-        return mode;
+        return choice;
     }
 
     match (option_env!("OSSM_WIFI_SSID"), option_env!("OSSM_WIFI_PASSWORD")) {
@@ -96,14 +116,15 @@ pub fn initial_mode(store: Option<&mut WifiStore>) -> WifiMode {
                 || home_password.push_str(password.unwrap_or("")).is_err()
             {
                 error!("OSSM_WIFI_SSID or OSSM_WIFI_PASSWORD is too long");
-                return WifiMode::Direct;
+                return WifiChoice::default();
             }
             WifiMode::Home {
                 ssid: home_ssid,
                 password: home_password,
             }
+            .into()
         }
-        _ => WifiMode::Direct,
+        _ => WifiChoice::default(),
     }
 }
 
@@ -126,7 +147,7 @@ pub struct Network {
     pub controller: &'static mut WifiController<'static>,
     pub sta: WifiDevice<'static>,
     pub esp_now: &'static EspNowManager<'static>,
-    pub mode: WifiMode,
+    pub plan: Plan,
     pub store: Option<WifiStore>,
     /// The stored WebSocket access key
     pub key: Option<web_telemetry::AccessKey>,
@@ -165,7 +186,8 @@ pub fn start(
     spawner.must_spawn(connection_task(
         network.controller,
         network.esp_now,
-        network.mode,
+        stack,
+        network.plan,
         motion.clone(),
         store,
     ));
@@ -180,6 +202,8 @@ pub fn start(
     if let Ok(text) = core::str::from_utf8(&code) {
         provisioning::set_control_code(text);
     }
+    machine::shared().set_access_key(key);
+    machine::shared().update_link(|link| link.fixed_key = fixed_access_key().is_some());
     let key_text = web_telemetry::secure::encode_key(&key);
     provisioning::set_access_key(&key_text);
     // Whoever reads the serial log has the machine at hand anyway
@@ -192,6 +216,9 @@ pub fn start(
     let storage = web_telemetry::Storage {
         save_limits: Some(save_limits),
         save_snapshot: Some(save_snapshot),
+        save_tuning: Some(save_tuning),
+        save_apps: Some(save_apps),
+        save_name: Some(save_name),
         presets: stored.0,
         last: stored.1,
     };
@@ -211,11 +238,8 @@ fn access_key(
     store: Option<&mut WifiStore>,
     motion: &MotionObserver,
 ) -> AccessKey {
-    if let Some(text) = option_env!("OSSM_WS_KEY").filter(|text| !text.is_empty()) {
-        match web_telemetry::secure::decode_key(text) {
-            Some(key) => return key,
-            None => error!("OSSM_WS_KEY is not 32 bytes in base64url, ignoring it"),
-        }
+    if let Some(key) = fixed_access_key() {
+        return key;
     }
     if let Some(key) = stored {
         return key;
@@ -241,6 +265,28 @@ fn access_key(
     key
 }
 
+/// `OSSM_WS_KEY` from the build.
+fn fixed_access_key() -> Option<AccessKey> {
+    let text = option_env!("OSSM_WS_KEY").filter(|text| !text.is_empty())?;
+    let key = web_telemetry::secure::decode_key(text);
+    if key.is_none() {
+        error!("OSSM_WS_KEY is not 32 bytes in base64url, ignoring it");
+    }
+    key
+}
+
+/// Stores a new access key and control code, which count from the next start.
+/// Everything that uses the old ones is out then; apps with a key of their own
+/// stay. False: nothing changed. Only while the machine stands still.
+fn renew_access(store: Option<&mut WifiStore>) -> bool {
+    let (Some(store), Ok(trng)) = (store, Trng::try_new()) else { return false };
+    let mut key = [0u8; 32];
+    trng.read(&mut key);
+    // The code first: when the power goes in between, the old key still works
+    let code = fixed_control_code().is_some() || store.save_code(&random_code(&Rng::new()));
+    code && store.save_key(&key)
+}
+
 /// Cryptographically secure random bytes for the WebSocket handshake
 fn fill_random(buf: &mut [u8]) {
     match Trng::try_new() {
@@ -249,17 +295,157 @@ fn fill_random(buf: &mut [u8]) {
     }
 }
 
+/// What a remote's request or new settings lead to, handled in one place.
+struct Changes {
+    plan: Plan,
+    /// The choice still has to be stored (not while moving)
+    unsaved: bool,
+    /// The plan changed and nobody acted on it yet: [`wait`](Self::wait) may be
+    /// dropped right after it took a request
+    changed: bool,
+    /// While in [`Doing::Setup`]
+    setup_ends: Instant,
+    store: &'static mut Option<WifiStore>,
+    motion: MotionObserver,
+}
+
+impl Changes {
+    /// Takes what the plan decided.
+    async fn take(&mut self, next: Next) {
+        match next {
+            Next::Stay => {}
+            Next::Go => self.changed = true,
+            Next::StoreAndGo => {
+                self.changed = true;
+                self.unsaved = true;
+            }
+            Next::RestartIntoSetup => {
+                info!("Restarting for new WiFi settings");
+                Timer::after(REQUEST_DELAY).await;
+                // The motor is off by then (see `ossm_m5_remote`); it may have
+                // been started again just now
+                if is_moving(&self.motion) {
+                    warn!("Not restarting: the machine moves");
+                    return;
+                }
+                crate::diagnostics::restart_into_setup();
+            }
+        }
+    }
+
+    /// Stores the choice, once the machine stands still.
+    fn flush(&mut self) {
+        if self.unsaved && !is_moving(&self.motion) {
+            // Retried later if it fails. Without a store there is nothing to do
+            self.unsaved = self.store.as_mut().is_some_and(|store| !store.save(self.plan.stored()));
+        }
+        SETTINGS_UNSAVED.store(self.unsaved, Ordering::Release);
+    }
+
+    /// Waits until something else is to be done, see [`Plan::doing`].
+    /// Meanwhile stores what could not be stored yet.
+    async fn wait(&mut self) {
+        while !self.changed {
+            self.flush();
+            let setup = *self.plan.doing() == Doing::Setup;
+            let retry_store = async {
+                match self.unsaved {
+                    true => Timer::after_millis(500).await,
+                    false => core::future::pending().await,
+                }
+            };
+            let setup_over = async {
+                match setup {
+                    true => Timer::at(self.setup_ends).await,
+                    false => core::future::pending().await,
+                }
+            };
+            let mut answering = false;
+            let next = match select4(
+                provisioning::REQUEST.wait(),
+                machine::shared().next_link_request(),
+                setup_over,
+                retry_store,
+            )
+            .await
+            {
+                Either4::First(mode) => {
+                    let reachable = MODE.load(Ordering::Acquire) != MODE_UNAVAILABLE;
+                    self.plan.settings(mode, reachable)
+                }
+                Either4::Second(request) => {
+                    if request == LinkRequest::Setup {
+                        self.setup_ends = Instant::now() + SETUP_TIMEOUT;
+                    }
+                    answering = true;
+                    if request == LinkRequest::NewKey {
+                        // The answer first: writing holds up everything
+                        Timer::after(REQUEST_DELAY).await;
+                        if is_moving(&self.motion) || !renew_access(self.store.as_mut()) {
+                            warn!("No new access key: could not store it now");
+                            continue;
+                        }
+                        info!("New access key and control code");
+                    }
+                    self.plan.request(request, crate::radio::bluetooth_on())
+                }
+                Either4::Third(()) => {
+                    info!("No new WiFi settings came");
+                    self.plan.setup_over()
+                }
+                Either4::Fourth(()) => continue,
+            };
+            self.take(next).await;
+            if self.changed {
+                // The machine restarts without Bluetooth once this works
+                REMOTE_SETUP.store(*self.plan.doing() == Doing::Home, Ordering::Release);
+                if *self.plan.doing() == Doing::Home || matches!(self.plan.doing(), Doing::Trial(_)) {
+                    // At once, so Improv does not take the old network's
+                    // address for the new one's
+                    provisioning::start_attempt();
+                }
+                self.flush();
+                if answering {
+                    Timer::after(REQUEST_DELAY).await;
+                }
+            }
+        }
+    }
+}
+
+/// Tells the remotes what the machine does about WiFi. The channel follows in
+/// [`provisioning_window_task`].
+fn publish_plan(plan: &Plan) {
+    let network = plan.network().map_or(0, |network| machine::network_tag(&network.ssid));
+    machine::shared().update_link(|link| {
+        link.available = true;
+        link.network = network;
+        link.wanted = plan.wants_wifi();
+        link.channel = 0;
+    });
+}
+
 /// Applies the WiFi mode, keeps the WiFi connected and switches modes when a
-/// remote sends new settings.
+/// remote asks for it or sends new settings.
 #[embassy_executor::task]
 async fn connection_task(
     controller: &'static mut WifiController<'static>,
     esp_now: &'static EspNowManager<'static>,
-    mut mode: WifiMode,
+    stack: Stack<'static>,
+    plan: Plan,
     motion: MotionObserver,
     store: &'static mut Option<WifiStore>,
 ) {
-    let mut unsaved: Option<WifiMode> = None;
+    let mut changes = Changes {
+        plan,
+        unsaved: false,
+        changed: false,
+        setup_ends: Instant::now() + SETUP_TIMEOUT,
+        store,
+        motion: motion.clone(),
+    };
+    // What the driver was told to join
+    let mut configured: Option<KnownNetwork> = None;
     log_disconnect_reasons();
     // The driver's default modem sleep only wakes at the router's beacons
     // (about every 100 ms): replies, and with them the live telemetry, then
@@ -269,75 +455,161 @@ async fn connection_task(
     }
 
     loop {
-        let next = match &mode {
-            WifiMode::Direct => {
+        changes.changed = false;
+        publish_plan(&changes.plan);
+        match changes.plan.doing().clone() {
+            doing @ (Doing::Direct | Doing::Setup) => {
+                leave(controller, esp_now).await;
                 MODE.store(MODE_DIRECT, Ordering::Release);
                 provisioning::set_status("direct");
-                info!("WiFi: direct mode, ESP-NOW on channel {}", DIRECT_CHANNEL);
-                wait_for_new_mode(&mode, &mut unsaved, store, &motion).await
+                if doing == Doing::Setup {
+                    info!("WiFi setup: waiting for new settings over Bluetooth, ESP-NOW on channel {}", DIRECT_CHANNEL);
+                } else {
+                    info!("WiFi: direct mode, ESP-NOW on channel {}", DIRECT_CHANNEL);
+                }
+                crate::radio::BLUETOOTH_NEEDED.signal(());
+                changes.wait().await;
             }
-            WifiMode::Home { ssid, password } => {
+            Doing::Trial(network) => {
+                info!("Trying WiFi '{}'", network.ssid);
+                TRIAL.store(true, Ordering::Release);
+                machine::shared().set_home_wifi(false);
                 MODE.store(MODE_HOME, Ordering::Release);
                 provisioning::set_status("home:connecting");
-                if let Err(err) = controller.set_config(&client_config(ssid, password)) {
-                    error!("Invalid WiFi configuration: {:?}", err);
-                }
-                match select(
-                    stay_connected(controller, ssid),
-                    wait_for_new_mode(&mode, &mut unsaved, store, &motion),
-                )
-                .await
-                {
-                    // The home WiFi is not reachable: work directly (the stored
-                    // mode stays home WiFi), with Bluetooth on so a remote or
-                    // Home Assistant can set up another network, and try the
-                    // home WiFi again now and then
-                    Either::First(()) => {
-                        let _ = controller.disconnect_async().await;
-                        warn!(
-                            "WiFi '{}' not reachable: direct mode and Bluetooth, trying it again every {}s",
-                            ssid,
-                            HOME_RETRY_INTERVAL.as_secs()
-                        );
+                configured = Some(network.clone());
+                let tried = select(try_network(controller, stack, &network), changes.wait()).await;
+                if let Either::First(works) = tried {
+                    let next = if works {
+                        info!("WiFi '{}' works", network.ssid);
+                        changes.plan.trial_worked()
+                    } else {
+                        warn!("WiFi '{}' does not work: going back", network.ssid);
+                        leave(controller, esp_now).await;
                         MODE.store(MODE_UNAVAILABLE, Ordering::Release);
                         provisioning::set_status("home:unavailable");
-                        if let Err(err) = esp_now.set_channel(DIRECT_CHANNEL) {
-                            warn!("Could not set the ESP-NOW channel: {:?}", err);
-                        }
-                        crate::radio::BLUETOOTH_NEEDED.signal(());
-                        match select(
-                            wait_for_new_mode(&mode, &mut unsaved, store, &motion),
-                            retry_home(controller, ssid, esp_now, &motion),
-                        )
-                        .await
-                        {
-                            Either::First(next) => {
-                                // A retry may still be connecting in the driver:
-                                // stop it, or it could move ESP-NOW to the
-                                // router's channel after all
-                                let _ = controller.disconnect();
-                                next
-                            }
-                            // Reachable again: carry on with the home WiFi
-                            Either::Second(()) => mode.clone(),
-                        }
-                    }
-                    Either::Second(next) => {
-                        let _ = controller.disconnect_async().await;
-                        next
+                        machine::shared().update_link(|link| link.wanted = false);
+                        Timer::after(TRIAL_REPORT).await;
+                        changes.setup_ends = Instant::now() + SETUP_TIMEOUT;
+                        changes.plan.trial_failed()
+                    };
+                    changes.take(next).await;
+                    changes.flush();
+                    if works && next != Next::Stay {
+                        // Stored: now it counts
+                        REMOTE_SETUP.store(true, Ordering::Release);
+                        report_online(stack);
                     }
                 }
+                TRIAL.store(false, Ordering::Release);
             }
-        };
-
-        if next == WifiMode::Direct {
-            // Back to the channel the remote uses without WiFi
-            if let Err(err) = esp_now.set_channel(DIRECT_CHANNEL) {
-                warn!("Could not set the ESP-NOW channel: {:?}", err);
+            Doing::Home => {
+                let Some(network) = changes.plan.stored().in_use().cloned() else {
+                    // Not possible, see `Plan`
+                    let next = changes.plan.request(LinkRequest::Direct, true);
+                    changes.take(next).await;
+                    continue;
+                };
+                let ssid = network.ssid.as_str();
+                MODE.store(MODE_HOME, Ordering::Release);
+                let connected = matches!(esp_radio::wifi::sta_state(), WifiStaState::Connected);
+                if !connected || configured.as_ref() != Some(&network) {
+                    provisioning::set_status("home:connecting");
+                    // Off another network, and an attempt the driver may still be making
+                    let _ = with_timeout(Duration::from_secs(3), controller.disconnect_async()).await;
+                    let _ = controller.disconnect();
+                    configured = Some(network.clone());
+                    if let Err(err) = controller.set_config(&client_config(ssid, &network.password)) {
+                        error!("Invalid WiFi configuration: {:?}", err);
+                    }
+                }
+                if let Either::First(()) = select(stay_connected(controller, ssid), changes.wait()).await {
+                    // The home WiFi is not reachable: work directly (the stored
+                    // choice stays home WiFi), with Bluetooth on so a remote or
+                    // Home Assistant can set up another network, and try the
+                    // home WiFi again now and then
+                    leave(controller, esp_now).await;
+                    warn!(
+                        "WiFi '{}' not reachable: direct mode and Bluetooth, trying it again every {}s",
+                        ssid,
+                        HOME_RETRY_INTERVAL.as_secs()
+                    );
+                    MODE.store(MODE_UNAVAILABLE, Ordering::Release);
+                    provisioning::set_status("home:unavailable");
+                    crate::radio::BLUETOOTH_NEEDED.signal(());
+                    // Reachable again, or something else to do: a retry may
+                    // still be connecting in the driver, which could move
+                    // ESP-NOW to the router's channel after all. What comes
+                    // next stops it.
+                    select(changes.wait(), retry_home(controller, ssid, esp_now, &motion)).await;
+                }
             }
         }
-        mode = next;
     }
+}
+
+/// Off any WiFi network, on the channel remotes use without WiFi.
+async fn leave(controller: &mut WifiController<'static>, esp_now: &EspNowManager<'static>) {
+    // Also stops an attempt the driver is still making
+    let _ = with_timeout(Duration::from_secs(3), controller.disconnect_async()).await;
+    let _ = controller.disconnect();
+    if let Err(err) = esp_now.set_channel(DIRECT_CHANNEL) {
+        warn!("Could not set the ESP-NOW channel: {:?}", err);
+    }
+}
+
+/// Joins `network` and waits for an address. False when that takes too long,
+/// or it is refused a few times.
+async fn try_network(
+    controller: &mut WifiController<'static>,
+    stack: Stack<'static>,
+    network: &KnownNetwork,
+) -> bool {
+    let attempts = async {
+        // The address must be the new network's
+        let _ = with_timeout(Duration::from_secs(3), controller.disconnect_async()).await;
+        let _ = controller.disconnect();
+        let _ = with_timeout(Duration::from_secs(3), stack.wait_config_down()).await;
+        if let Err(err) = controller.set_config(&client_config(&network.ssid, &network.password)) {
+            error!("Invalid WiFi configuration: {:?}", err);
+            return false;
+        }
+        log_access_points(controller, &network.ssid).await;
+        for _ in 0..TRIAL_ATTEMPTS {
+            match with_timeout(CONNECT_ATTEMPT_TIMEOUT, controller.connect_async()).await {
+                Ok(Ok(())) => {
+                    // The router may be slow to give an address, or lose us
+                    let lost = async {
+                        while matches!(esp_radio::wifi::sta_state(), WifiStaState::Connected) {
+                            Timer::after_millis(200).await;
+                        }
+                    };
+                    if let Either::First(()) = select(stack.wait_config_up(), lost).await {
+                        return true;
+                    }
+                }
+                Ok(Err(err)) => warn!("Failed to connect to WiFi: {:?}", err),
+                Err(TimeoutError) => warn!("No answer from the WiFi driver"),
+            }
+            let _ = controller.disconnect();
+            Timer::after_millis(1000).await;
+        }
+        false
+    };
+    with_timeout(TRIAL_TIMEOUT, attempts).await.unwrap_or(false)
+}
+
+/// The machine is on the home WiFi: tells the remotes its address. False
+/// without one.
+fn report_online(stack: Stack<'static>) -> bool {
+    let Some(config) = stack.config_v4() else { return false };
+    machine::shared().set_home_wifi(true);
+    let mut status: String<32> = String::new();
+    let _ = write!(status, "home:{}", config.address.address());
+    provisioning::set_status(&status);
+    if REMOTE_SETUP.swap(false, Ordering::AcqRel) && crate::radio::bluetooth_on() {
+        RESTART_AFTER_SETUP.signal(());
+    }
+    true
 }
 
 /// While the home WiFi is unreachable: tries it again every
@@ -372,64 +644,15 @@ async fn retry_home(
     }
 }
 
-/// Waits for settings from a remote that differ from `current`. Meanwhile
-/// stores settings that could not be stored yet, once the machine stands still.
-async fn wait_for_new_mode(
-    current: &WifiMode,
-    unsaved: &mut Option<WifiMode>,
-    store: &mut Option<WifiStore>,
-    motion: &MotionObserver,
-) -> WifiMode {
-    loop {
-        if let Some(pending) = unsaved.take() {
-            if is_moving(motion) {
-                *unsaved = Some(pending);
-            } else if let Some(store) = store.as_mut() {
-                // Retried on the next round if it fails
-                if !store.save(&pending) {
-                    *unsaved = Some(pending);
-                }
-            }
-        }
-        SETTINGS_UNSAVED.store(unsaved.is_some(), Ordering::Release);
-
-        let request = if unsaved.is_some() {
-            // Check again soon whether it can be stored
-            match select(provisioning::REQUEST.wait(), Timer::after_millis(500)).await {
-                Either::First(request) => request,
-                Either::Second(()) => continue,
-            }
-        } else {
-            provisioning::REQUEST.wait().await
-        };
-
-        // The same network again while it is unreachable (e.g. Improv after
-        // the router came back): try it now instead of at the next retry
-        let retry = &request == current && MODE.load(Ordering::Acquire) == MODE_UNAVAILABLE;
-        if &request != current || retry {
-            let home = matches!(request, WifiMode::Home { .. });
-            if home {
-                // At once, so Improv does not take the old network's
-                // address for the new one's
-                provisioning::start_attempt();
-            }
-            REMOTE_SETUP.store(home, Ordering::Release);
-            if !retry {
-                *unsaved = Some(request.clone());
-                SETTINGS_UNSAVED.store(true, Ordering::Release);
-            }
-            return request;
-        }
-    }
-}
-
 /// Keeps the WiFi connected. Returns when it could not (re)connect within
 /// [`HOME_WIFI_TIMEOUT`]: at the start, or after the connection was lost (a
 /// router that restarts is usually back within that time).
 async fn stay_connected(controller: &mut WifiController<'static>, ssid: &str) {
     let mut give_up_at = Instant::now() + HOME_WIFI_TIMEOUT;
 
-    log_access_points(controller, ssid).await;
+    if !matches!(esp_radio::wifi::sta_state(), WifiStaState::Connected) {
+        log_access_points(controller, ssid).await;
+    }
 
     loop {
         if Instant::now() >= give_up_at {
@@ -505,6 +728,22 @@ fn is_moving(motion: &MotionObserver) -> bool {
     )
 }
 
+/// The channel the radio is on, 0 while it looks for a network.
+fn radio_channel() -> u8 {
+    if home_mode() && !matches!(esp_radio::wifi::sta_state(), WifiStaState::Connected) {
+        return 0;
+    }
+    unsafe extern "C" {
+        fn esp_wifi_get_channel(primary: *mut u8, second: *mut u32) -> i32;
+    }
+    let (mut primary, mut second) = (0, 0);
+    // SAFETY: only writes the two values; the WiFi driver runs
+    match unsafe { esp_wifi_get_channel(&mut primary, &mut second) } {
+        0 => primary,
+        _ => 0,
+    }
+}
+
 /// Remotes may change the WiFi settings shortly after boot, and whenever
 /// there is no working home WiFi (none set up, or unreachable), while the
 /// machine is not moving (switching modes moves ESP-NOW to another channel).
@@ -515,10 +754,22 @@ async fn provisioning_window_task(motion: MotionObserver) {
         "Remotes can change the WiFi settings for the next {}s, and while there is no home WiFi",
         PROVISIONING_WINDOW.as_secs()
     );
+    // Someone is there to switch it on. After any other restart a remote has to
+    // prove itself, also when it restarted for one.
+    let switched_on = !crate::diagnostics::restarted_by_itself();
     let mut was_open = None;
     loop {
         let no_home_wifi = MODE.load(Ordering::Acquire) != MODE_HOME;
-        let open = Instant::now() < boot_window_end || no_home_wifi;
+        let boot_window = Instant::now() < boot_window_end;
+        let open = boot_window || no_home_wifi;
+        // Asked before `update_link`, which runs with the interrupts off: the
+        // driver waits for its own lock, e.g. while it scans, and would then
+        // wait forever
+        let channel = radio_channel();
+        machine::shared().update_link(|link| {
+            link.locked = !(no_home_wifi || (boot_window && switched_on));
+            link.channel = channel;
+        });
         let allowed = open && !is_moving(&motion);
         provisioning::set_allowed(allowed);
         SETUP_OPEN.store(allowed, Ordering::Release);
@@ -565,17 +816,12 @@ async fn status_task(stack: Stack<'static>) {
     loop {
         stack.wait_config_up().await;
         crate::ota::set_online(true);
-        if let Some(config) = stack.config_v4() {
-            if home_mode() {
-                let mut status: String<32> = String::new();
-                let _ = write!(status, "home:{}", config.address.address());
-                provisioning::set_status(&status);
-                if REMOTE_SETUP.swap(false, Ordering::AcqRel) && crate::radio::bluetooth_on() {
-                    RESTART_AFTER_SETUP.signal(());
-                }
-            }
+        // A trial reports once it is stored
+        if home_mode() && !TRIAL.load(Ordering::Acquire) {
+            report_online(stack);
         }
         stack.wait_config_down().await;
+        machine::shared().set_home_wifi(false);
         crate::ota::set_online(false);
     }
 }
@@ -678,10 +924,28 @@ pub fn set_stored(presets: [Option<Snapshot>; web_telemetry::presets::SLOTS], la
     critical_section::with(|cs| STORED.borrow(cs).set((presets, last)));
 }
 
+/// Stores the paired apps. Only called while the machine stands still.
+fn save_apps(apps: &[PairedApp]) -> Result<(), &'static str> {
+    let mut store = critical_section::with(|cs| CODE_STORE.borrow(cs).get()).ok_or("store_failed")?;
+    if store.save_apps(apps) { Ok(()) } else { Err("store_failed") }
+}
+
+/// Stores the machine's name. Only called while the machine stands still.
+fn save_name(name: Option<AppName>) -> Result<(), &'static str> {
+    let mut store = critical_section::with(|cs| CODE_STORE.borrow(cs).get()).ok_or("store_failed")?;
+    if store.save_name(name) { Ok(()) } else { Err("store_failed") }
+}
+
 /// Stores a preset or the last settings. Only called while the machine stands still.
 fn save_snapshot(slot: usize, data: Option<&[u8; web_telemetry::presets::RECORD_BYTES]>) -> Result<(), &'static str> {
     let mut store = critical_section::with(|cs| CODE_STORE.borrow(cs).get()).ok_or("store_failed")?;
     if store.save_snapshot(slot, data) { Ok(()) } else { Err("store_failed") }
+}
+
+/// Stores the motor tuning. Only called while the machine stands still.
+fn save_tuning(saved: &ossm::tuning::Saved) -> Result<(), &'static str> {
+    let mut store = critical_section::with(|cs| CODE_STORE.borrow(cs).get()).ok_or("store_failed")?;
+    if store.save_tuning(saved) { Ok(()) } else { Err("store_failed") }
 }
 
 /// Stores safety limits the controlling client set (`web_telemetry`'s

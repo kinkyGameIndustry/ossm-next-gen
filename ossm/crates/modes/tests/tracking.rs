@@ -102,7 +102,7 @@ fn torque_yields_reverses_and_respects_stop() {
     let mut engine = pin!(runner.run(&tx, AnyPattern::all_builtin(), embassy_time::Delay));
     let mut test = pin!(async {
         assert!(tracking::configure(tracking::Settings {
-            output_pct: 40,
+            output_permille: 400,
             ..tracking::Settings::DEFAULT
         }));
 
@@ -112,7 +112,7 @@ fn torque_yields_reverses_and_respects_stop() {
         // Torque is a switch now: Simple Stroke with Torque on is the old
         // Torque pattern, and Force is the Torque output
         let torque = index("Simple Stroke");
-        let force = |pct: u16| assert!(tracking::configure(tracking::Settings { output_pct: pct, ..tracking::settings() }));
+        let force = |pct: u16| assert!(tracking::configure(tracking::Settings { output_permille: pct * 10, ..tracking::settings() }));
         let sender = &patterns;
         let wait_for = |phase| async move {
             for _ in 0..200 {
@@ -297,7 +297,7 @@ fn torque_yields_reverses_and_respects_stop() {
         // A single immediate retry, then reverse: the plain reversal of
         // earlier versions (resistance.rs covers the other settings).
         assert!(tracking::configure(tracking::Settings {
-            output_pct: 40,
+            output_permille: 400,
             give_mm: 0,
             hold_ms: 0,
             attempts: 1,

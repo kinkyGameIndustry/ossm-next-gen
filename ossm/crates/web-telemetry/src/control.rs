@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_time::Duration;
 
+use modes::machine::{App, CommandResult};
+
 use crate::ControlCode;
 
 type ChangeCode = fn(&ControlCode) -> Result<(), &'static str>;
@@ -77,6 +79,11 @@ pub fn controller() -> Option<usize> {
     }
 }
 
+/// Take control for connection `id`, whoever has it.
+pub fn take_over(id: usize) {
+    CONTROLLER.store(id as u8 + 1, Ordering::Release);
+}
+
 /// Give up control, if connection `id` has it.
 pub fn release(id: usize) {
     let _ = CONTROLLER.compare_exchange(id as u8 + 1, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -94,7 +101,10 @@ pub fn code_matches(expected: &[u8], given: &str) -> bool {
 /// A message from a client.
 #[derive(Debug, PartialEq)]
 pub enum Command<'a> {
-    Auth(&'a str),
+    /// Takes control, with the control code or (paired apps) the user's
+    /// consent. `ask`: put the question on the remote. `take`: also from who
+    /// operates now. `remote`: it is part of the M5 remote with this address
+    Auth { code: Option<&'a str>, app: App, ask: bool, take: Option<bool>, remote: Option<[u8; 6]> },
     Ping,
     Play(usize),
     Pause,
@@ -113,10 +123,14 @@ pub enum Command<'a> {
     Move(f64),
     /// Change the control code (6 digits)
     SetCode(&'a str),
+    /// A name for the machine, `""` for none of its own
+    Name(&'a str),
     /// Torque on or off, for every pattern
     Torque(bool),
     /// Torque settings, any of them (see [`tracking_update`])
     Tracking(ossm::tracking::Update),
+    /// Motor tuning, any of the settings (see [`tuning_update`])
+    Tuning { update: ossm::tuning::Update, save: bool },
     /// Announce a firmware image (see [`crate::update`]): its size in bytes
     /// and its SHA-256
     Update { size: u32, sha256: [u8; 32] },
@@ -135,7 +149,17 @@ pub enum Command<'a> {
 /// string and number values are supported.
 pub fn parse(text: &str) -> Option<Command<'_>> {
     match string_field(text, "type")? {
-        "auth" => Some(Command::Auth(string_field(text, "code")?)),
+        "auth" => {
+            let code = string_field(text, "code");
+            // A code of another type is a mistake, not a question for consent
+            (code.is_some() || raw_field(text, "code").is_none()).then(|| Command::Auth {
+                code,
+                app: App::parse(string_field(text, "client")),
+                ask: bool_field(text, "ask").unwrap_or(false),
+                take: bool_field(text, "take"),
+                remote: string_field(text, "remote").and_then(crate::update::parse_hex::<6>),
+            })
+        }
         "ping" => Some(Command::Ping),
         "play" => {
             let pattern = number_field(text, "pattern")?;
@@ -161,6 +185,11 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
             }
         }
         "tracking" => tracking_update(text).map(Command::Tracking),
+        "tuning" => {
+            let save = bool_field(text, "save").unwrap_or(false);
+            let update = tuning_update(text)?;
+            (save || !update.is_empty()).then_some(Command::Tuning { update, save })
+        }
         "torque" => bool_field(text, "on").map(Command::Torque),
         "update" => {
             let size = number_field(text, "size")?;
@@ -168,6 +197,7 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
             (size >= 1.0 && size <= u32::MAX as f64 && size as u32 as f64 == size)
                 .then(|| Command::Update { size: size as u32, sha256 })
         }
+        "name" => string_field(text, "name").map(Command::Name),
         "code" => Some(Command::SetCode(string_field(text, "code")?)),
         "move" => number_field(text, "position")
             .filter(|position| (0.0..=1.0).contains(position))
@@ -184,6 +214,19 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
                 .then_some(set)
         }
         _ => None,
+    }
+}
+
+/// Why a message did not parse: a value this firmware does not take, or a
+/// message it does not know.
+pub fn refusal(text: &str) -> CommandResult {
+    const KNOWN: [&str; 17] = [
+        "auth", "ping", "play", "pause", "resume", "stop", "release", "limits", "preset", "tracking", "tuning",
+        "torque", "update", "code", "move", "set", "name",
+    ];
+    match string_field(text, "type") {
+        Some(name) if KNOWN.contains(&name) => CommandResult::Invalid,
+        _ => CommandResult::Unsupported,
     }
 }
 
@@ -205,6 +248,38 @@ fn limits_update(text: &str) -> Option<ossm::safety::Update> {
         acceleration: field("acceleration").ok()?,
     };
     (!update.is_empty()).then_some(update)
+}
+
+/// The settings in a `tuning` message, each a whole number.
+/// `ff` -1 switches feedforward off. Their ranges are checked when they are
+/// applied (see [`ossm::tuning::Settings::valid`]).
+fn tuning_update(text: &str) -> Option<ossm::tuning::Update> {
+    let field = |name| -> Result<Option<i32>, ()> {
+        if raw_field(text, name).is_none() {
+            return Ok(None);
+        }
+        let value = number_field(text, name).ok_or(())?;
+        let whole = value as i32;
+        if f64::from(whole) == value { Ok(Some(whole)) } else { Err(()) }
+    };
+    let word = |name| -> Result<Option<u16>, ()> {
+        field(name)?.map(|value| u16::try_from(value).map_err(|_| ())).transpose()
+    };
+    let byte = |value: i32| u8::try_from(value).map_err(|_| ());
+    let update = ossm::tuning::Update {
+        rate_hz: word("rate").ok()?,
+        softness_pct: field("soft").ok()?.map(byte).transpose().ok()?,
+        acceleration: word("accel").ok()?,
+        feedforward_pct: match field("ff").ok()? {
+            None => None,
+            Some(-1) => Some(None),
+            Some(pct) => Some(Some(byte(pct).ok()?)),
+        },
+        speed_p_pct: word("speedP").ok()?,
+        speed_i_pct: word("speedI").ok()?,
+        position_p_pct: word("positionP").ok()?,
+    };
+    Some(update)
 }
 
 /// The Torque settings in a `tracking` message. Each field is optional, but
@@ -233,7 +308,7 @@ fn tracking_update(text: &str) -> Option<ossm::tracking::Update> {
         return None;
     }
     let update = Update {
-        output_pct: integer("output", 5, 100).ok()?,
+        output_permille: integer("output", 1, 100).ok()?.map(ossm::tracking::force_to_output),
         acceleration_mm_s2: integer("accel", 50, 300).ok()?,
         error_mm: integer("error", 2, 10).ok()?,
         give_mm: integer("give", 0, 40).ok()?,
@@ -292,9 +367,26 @@ fn number_field(text: &str, key: &str) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
+/// Tests that take control: one at a time, as there is one controller.
+#[cfg(test)]
+pub(crate) static ONE_CONTROLLER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_why_a_message_is_refused() {
+        for (text, result) in [
+            (r#"{"type":"play","pattern":1.5}"#, CommandResult::Invalid),
+            (r#"{"type":"set","speed":"fast"}"#, CommandResult::Invalid),
+            (r#"{"type":"explode"}"#, CommandResult::Unsupported),
+            ("not json", CommandResult::Unsupported),
+        ] {
+            assert_eq!(parse(text), None);
+            assert_eq!(refusal(text), result, "{text}");
+        }
+    }
 
     #[test]
     fn parses_the_old_five_tracking_limits() {
@@ -303,7 +395,7 @@ mod tests {
         assert_eq!(
             parse(config),
             Some(Command::Tracking(Update {
-                output_pct: Some(100),
+                output_permille: Some(500),
                 retry_speed_mm_s: Some(20),
                 acceleration_mm_s2: Some(100),
                 error_mm: Some(6),
@@ -332,7 +424,7 @@ mod tests {
             after: After::Reverse,
             creep_mm: 0,
             detect_ms: 350,
-            output_pct: 80,
+            output_permille: ossm::tracking::force_to_output(80),
             acceleration_mm_s2: 150,
             error_mm: 4,
         });
@@ -365,8 +457,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_tuning() {
+        use ossm::tuning::Update;
+        assert_eq!(
+            parse(r#"{"type":"tuning","rate":200,"soft":40,"accel":30000,"ff":50,"speedP":80,"speedI":150,"positionP":70}"#),
+            Some(Command::Tuning { save: false, update: Update {
+                rate_hz: Some(200),
+                softness_pct: Some(40),
+                acceleration: Some(30_000),
+                feedforward_pct: Some(Some(50)),
+                speed_p_pct: Some(80),
+                speed_i_pct: Some(150),
+                position_p_pct: Some(70),
+            } })
+        );
+        assert_eq!(
+            parse(r#"{"type":"tuning","ff":-1}"#),
+            Some(Command::Tuning { save: false, update: Update { feedforward_pct: Some(None), ..Update::default() } })
+        );
+        assert_eq!(
+            parse(r#"{"type":"tuning","save":true}"#),
+            Some(Command::Tuning { save: true, update: Update::default() })
+        );
+        assert_eq!(
+            parse(r#"{"type":"tuning","rate":200,"save":true}"#),
+            Some(Command::Tuning { save: true, update: Update { rate_hz: Some(200), ..Update::default() } })
+        );
+        for bad in [
+            r#"{"type":"tuning"}"#,
+            r#"{"type":"tuning","save":false}"#,
+            r#"{"type":"tuning","save":true,"rate":"fast"}"#,
+            r#"{"type":"tuning","ff":-2}"#,
+            r#"{"type":"tuning","soft":300}"#,
+            r#"{"type":"tuning","rate":200.5}"#,
+            r#"{"type":"tuning","rate":70000}"#,
+            r#"{"type":"tuning","rate":200,"accel":"fast"}"#,
+        ] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn parses_commands() {
-        assert_eq!(parse(r#"{"type":"auth","code":"042137"}"#), Some(Command::Auth("042137")));
+        for (client, app) in [
+            ("", App::Other),
+            (r#","client":"viewer""#, App::Viewer),
+            (r#","client":"ost""#, App::Ost),
+            (r#","client":"watch""#, App::Other),
+            (r#","client":3"#, App::Other),
+        ] {
+            let text = std::format!(r#"{{"type":"auth","code":"042137"{client}}}"#);
+            assert_eq!(parse(&text), Some(Command::Auth { code: Some("042137"), app, ask: false, take: None, remote: None }));
+        }
         assert_eq!(parse(r#"{"type":"ping"}"#), Some(Command::Ping));
         assert_eq!(parse(r#"{ "type" : "play" , "pattern" : 7 }"#), Some(Command::Play(7)));
         assert_eq!(parse(r#"{"type":"stop"}"#), Some(Command::Stop));
@@ -429,6 +571,7 @@ mod tests {
 
     #[test]
     fn one_controller() {
+        let _guard = ONE_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
         assert!(take(0));
         assert!(take(0));
         assert!(!take(1));

@@ -59,6 +59,21 @@ pub fn decode_key(text: &str) -> Option<AccessKey> {
     }
 }
 
+/// Appends `bytes` as base64 with padding.
+pub(crate) fn push_base64<const N: usize>(out: &mut heapless::String<N>, bytes: &[u8]) {
+    let mut buf = [0u8; 88];
+    if let Ok(len) = base64::engine::general_purpose::STANDARD.encode_slice(bytes, &mut buf) {
+        let _ = out.push_str(core::str::from_utf8(&buf[..len]).unwrap_or(""));
+    }
+}
+
+/// `N` bytes (64 at most) from base64 with padding.
+pub(crate) fn decode_base64<const N: usize>(text: Option<&str>) -> Option<[u8; N]> {
+    let mut buf = [0u8; 66];
+    let len = base64::engine::general_purpose::STANDARD.decode_slice(text?, &mut buf).ok()?;
+    buf[..len].try_into().ok()
+}
+
 fn proof_mac(key: &AccessKey, server_salt: &[u8], client_salt: &[u8]) -> Hmac<Sha256> {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
     mac.update(PROOF_LABEL);

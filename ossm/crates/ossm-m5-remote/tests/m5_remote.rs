@@ -6,22 +6,25 @@
 //! the live file, and with `OSSM_VECTORS_OUT=<file>` they write what the
 //! machine sends, for the remote's test to decode.
 
-use std::collections::BTreeMap;
-use std::pin::pin;
-use std::task::{Context, Waker};
+mod common;
 
-use embassy_time::{Duration, MockDriver, Ticker, Timer};
-use modes::{Modes, OssmMode, RemoteId, Scope, SupervisorCell, patterns};
-use ossm::{MechanicalConfig, MotionChannels, MotionLimits};
-use ossm_m5_remote::handler::{LinkState, MAX_NO_REMOTE_HEARTBEAT_MS, adds_peer, handle_packet};
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use common::{CONFIG, with_machine};
+use embassy_time::Timer;
+use modes::machine::Client;
+use ossm_m5_remote::frames::Address;
+use ossm_m5_remote::handler::{MAX_NO_REMOTE_HEARTBEAT_MS, adds_peer, handle_packet};
 use ossm_m5_remote::protocol::{
-    M5_ID, M5Command, M5Packet, OSSM_ID, PACKET_SIZE, REMOTE_PATTERNS, RemoteConfig,
+    M5_ID, M5Command, M5Packet, OSSM_ID, PACKET_SIZE, REMOTE_PATTERNS,
     engine_to_remote, remote_to_engine,
 };
-use pattern_engine::{EnginePhase, PatternEngine, pattern_list};
-use sim_board::SimBoard;
-use sim_motor::SimMotor;
+use pattern_engine::{EnginePhase, pattern_list};
 use zerocopy::IntoBytes;
+
+/// The remote's address
+const FROM: Address = [2, 0, 0, 0, 0, 1];
 
 /// What the remote sends, from its host test (`test/vectors/remote_to_ossm.txt`).
 const REMOTE_PACKETS: &str = include_str!("vectors/remote_to_ossm.txt");
@@ -45,11 +48,6 @@ const REMOTE_PATTERN_OPTIONS: [&str; 15] = [
     "Teasing Pounding",
     "None",
 ];
-
-const CONFIG: RemoteConfig = RemoteConfig {
-    max_velocity_mm_s: 600.0,
-    max_travel_mm: 180.0,
-};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -168,14 +166,17 @@ fn rejects_malformed_packets() {
     assert_eq!(M5Packet::decode(&shifted[1..]).unwrap().command, M5Command::On);
 }
 
+/// The heartbeats with patterns 0, 7 (Knot) and 14 (None) of a machine that
+/// did not measure its rail. `session` does, for the whole process, so it
+/// makes these first.
+static HEARTBEATS: LazyLock<[M5Packet; 3]> = LazyLock::new(|| [0, 7, 14].map(|idx| M5Packet::heartbeat(&CONFIG, idx)));
+
 #[test]
 fn what_the_machine_sends() {
-    let heartbeat = M5Packet::heartbeat(&CONFIG, 0);
     let on = M5Packet::ack(M5Command::On);
     let off = M5Packet::ack(M5Command::Off);
     // Knot is on the original roller (7), None is not (0)
-    let heartbeat_knot = M5Packet::heartbeat(&CONFIG, 7);
-    let heartbeat_none = M5Packet::heartbeat(&CONFIG, 14);
+    let [heartbeat, heartbeat_knot, heartbeat_none] = *HEARTBEATS;
     assert_eq!(heartbeat_knot.pattern, 7.0);
     assert_eq!(heartbeat_none.pattern, 0.0);
 
@@ -190,10 +191,11 @@ fn what_the_machine_sends() {
     assert_eq!(heartbeat.command, M5Command::PatternEngine);
     assert_eq!(heartbeat.command as i32, 30);
     // Checked by hand: 600.0 = 0x44160000, 180.0 = 0x43340000, 7.0 = 0x40e00000,
-    // little endian; connected = 1; command 30/11/10; target 99
+    // 1.0 = 0x3f800000, little endian; connected = 1; command 30/11/10;
+    // the heartbeat's value 1: this firmware takes the device link frames; target 99
     let golden = [
-        "0000164400003443000000000000000000000000000100001e0000000000000063000000",
-        "000016440000344300000000000000000000e040000100001e0000000000000063000000",
+        "0000164400003443000000000000000000000000000100001e0000000000803f63000000",
+        "000016440000344300000000000000000000e040000100001e0000000000803f63000000",
         "0000000000000000000000000000000000000000000000000b0000000000000063000000",
         "0000000000000000000000000000000000000000000000000a0000000000000063000000",
     ];
@@ -241,93 +243,36 @@ fn pairing() {
 
 #[test]
 fn heartbeat_timeout() {
-    with_machine(|m5| async move {
-        let link = LinkState::new();
+    with_machine(|rig| async move {
+        let (host, link) = (&rig.host, rig.host.link);
         assert_eq!(link.check_heartbeat(1_000), None);
         assert!(!link.is_connected());
         let heartbeat = packet("heartbeat");
-        assert_eq!(handle_packet(m5, &link, &heartbeat, &CONFIG, 5_000).await, None);
+        assert_eq!(handle_packet(host, &FROM, &heartbeat, 5_000).await, None);
         assert_eq!(link.check_heartbeat(5_500), Some(true));
         assert!(link.is_connected());
         assert_eq!(link.check_heartbeat(5_000 + MAX_NO_REMOTE_HEARTBEAT_MS), None);
         assert_eq!(link.check_heartbeat(5_001 + MAX_NO_REMOTE_HEARTBEAT_MS), Some(false));
         assert_eq!(link.check_heartbeat(30_000), None);
         // Commands alone do not keep the link: only heartbeats
-        handle_packet(m5, &link, &packet("speed_150"), &CONFIG, 40_000).await;
+        handle_packet(host, &FROM, &packet("speed_150"), 40_000).await;
         assert_eq!(link.check_heartbeat(40_001), None);
     });
-}
-
-/// Runs `scenario` against the real supervisor, pattern engine and motion
-/// controller on a virtual clock, like the modes crate's tests.
-fn with_machine<F, Fut>(scenario: F)
-where
-    F: FnOnce(&'static modes::RemoteHandle<OssmMode>) -> Fut,
-    Fut: core::future::Future<Output = ()>,
-{
-    // One virtual clock for the whole process: one machine at a time
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let (receiver, _observer, motion) = Box::leak(Box::new(MotionChannels::new())).split();
-    let (runner, _, sender) = Box::leak(Box::new(PatternEngine::new())).split();
-    let board = SimBoard::new(
-        SimMotor::new(),
-        Box::leak(Box::new(MechanicalConfig::default())),
-    );
-    let limits = MotionLimits {
-        min_position_mm: 10.0,
-        max_position_mm: 190.0,
-        ..Default::default()
-    };
-    let mut controller = receiver.into_controller(board, limits, 0.01);
-    let modes = Modes::new()
-        .mode(OssmMode::Patterns, patterns)
-        .start_in(OssmMode::Patterns);
-    let (supervisor, remotes) = Box::leak(Box::new(SupervisorCell::new())).init(modes, sender);
-    let scope = Scope::new()
-        .sends::<modes::PatternInput>()
-        .switches_modes();
-    let m5: &'static _ = Box::leak(Box::new(remotes.handle(RemoteId::M5, scope)));
-    let mut motor = pin!(async {
-        let mut tick = Ticker::every(Duration::from_millis(10));
-        loop {
-            controller.update().await.unwrap();
-            tick.next().await;
-        }
-    });
-    let mut run = pin!(supervisor.run(motion, runner));
-    let mut scenario = pin!(scenario(m5));
-    let mut cx = Context::from_waker(Waker::noop());
-    for _ in 0..40000 {
-        assert!(motor.as_mut().poll(&mut cx).is_pending());
-        assert!(run.as_mut().poll(&mut cx).is_pending());
-        if scenario.as_mut().poll(&mut cx).is_ready() {
-            return;
-        }
-        MockDriver::get().advance(Duration::from_millis(5));
-    }
-    panic!("scenario stalled at {:?}", m5.status());
 }
 
 /// A session as the remote drives it: the bytes it sends for each user
 /// action, and what the machine does.
 #[test]
 fn session() {
-    with_machine(|m5| async move {
-        let link = LinkState::new();
-        let wait = |phase: EnginePhase| async move {
-            for _ in 0..2000 {
-                if m5.status().engine == phase {
-                    return;
-                }
-                Timer::after_millis(10).await;
-            }
-            panic!("expected {phase:?}, saw {:?}", m5.status());
-        };
+    LazyLock::force(&HEARTBEATS);
+    with_machine(|rig| async move {
+        let (host, link, m5) = (&rig.host, rig.host.link, rig.m5());
+        let wait = |phase| rig.wait(phase);
+        let chosen = || usize::from(rig.machine().pattern(m5.status().engine));
         let mut now = 1_000;
         let mut send = async |name: &str| {
             now += 100;
-            let ack = handle_packet(m5, &link, &packet(name), &CONFIG, now).await;
+            let ack = handle_packet(host, &FROM, &packet(name), now).await;
             Timer::after_millis(20).await;
             ack
         };
@@ -346,7 +291,7 @@ fn session() {
             (0.25, 0.75, 0.5, -0.4)
         );
         // Selected while off: nothing plays yet
-        assert_eq!(link.current_pattern(), 14);
+        assert_eq!(chosen(), 14);
         assert!(!matches!(m5.status().engine, EnginePhase::Playing(_)));
 
         // Start: plays the selected pattern (None) and acks
@@ -383,14 +328,18 @@ fn session() {
         assert_eq!(link.check_heartbeat(now + MAX_NO_REMOTE_HEARTBEAT_MS + 1), Some(false));
         m5.lost().await;
         wait(EnginePhase::Paused(robo)).await;
+        // It operated the machine; gone for 10 s, it does no more
+        assert_eq!(rig.machine().operator(), Some(Client::M5(FROM)));
+        link.expire(now + MAX_NO_REMOTE_HEARTBEAT_MS + 1);
+        assert_eq!(rig.machine().operator(), None);
     });
 }
 
 /// Packets the remote never sends, but the machine must survive.
 #[test]
 fn invalid_values() {
-    with_machine(|m5| async move {
-        let link = LinkState::new();
+    with_machine(|rig| async move {
+        let (host, m5) = (&rig.host, rig.m5());
         let base = packet("pattern_engine_7");
         let with = |command, value: f32, target| M5Packet {
             command,
@@ -398,6 +347,7 @@ fn invalid_values() {
             target,
             ..base
         };
+        let chosen = || rig.machine().pattern(m5.status().engine);
         let before = m5.status();
         for p in [
             with(M5Command::PatternEngine, 16.0, OSSM_ID),
@@ -411,14 +361,14 @@ fn invalid_values() {
             with(M5Command::Speed, 300.0, 2),
             with(M5Command::On, 0.0, 2),
         ] {
-            assert_eq!(handle_packet(m5, &link, &p, &CONFIG, 1).await, None, "{p:?}");
+            assert_eq!(handle_packet(host, &FROM, &p, 1).await, None, "{p:?}");
         }
         Timer::after_millis(20).await;
         assert_eq!(m5.status(), before);
-        assert_eq!(link.current_pattern(), 0);
+        assert_eq!(chosen(), 0);
         // Out of range values are clamped
-        handle_packet(m5, &link, &with(M5Command::Sensation, 250.0, OSSM_ID), &CONFIG, 1).await;
-        handle_packet(m5, &link, &with(M5Command::Depth, 400.0, OSSM_ID), &CONFIG, 1).await;
+        handle_packet(host, &FROM, &with(M5Command::Sensation, 250.0, OSSM_ID), 1).await;
+        handle_packet(host, &FROM, &with(M5Command::Depth, 400.0, OSSM_ID), 1).await;
         Timer::after_millis(20).await;
         assert_eq!(m5.status().pattern.sensation, 1.0);
         assert_eq!(m5.status().pattern.depth, 1.0);

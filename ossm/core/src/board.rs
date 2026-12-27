@@ -101,9 +101,40 @@ pub trait Board {
         Ok(None)
     }
 
+    /// The position (mm) in the drive's answer to the last
+    /// [`set_position`](Self::set_position), once. The controller finds out
+    /// whether it is the measured position before it relies on it.
+    fn position_reply(&mut self) -> Option<f64> {
+        None
+    }
+
     /// Apply recovery limits at the drive. None restores normal tracking.
     async fn recovery_limits(&mut self, _limits: Option<(f64, f64)>) -> Result<(), Self::Error> {
         Ok(())
+    }
+
+    /// The gains in the drive now. `None` when it has none to tune (the
+    /// default).
+    async fn drive_gains(&mut self) -> Result<Option<crate::tuning::Gains>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Change a gain of the drive, until it loses power.
+    async fn set_drive_gain(&mut self, _gain: crate::tuning::Gain, _value: u16) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Write the drive's acceleration register for normal tracking, see
+    /// [`Settings::ramp`](crate::tuning::Settings::ramp). Only called while
+    /// the rod stands still.
+    async fn set_drive_ramp(&mut self, _ramp: u16) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// The acceleration (mm/s²) the drive can follow with `ramp` in its
+    /// acceleration register. `None`: no limit (the default).
+    fn ramp_limit_mm_s2(&self, _ramp: u16) -> Option<f64> {
+        None
     }
 
     /// Periodic housekeeping, called every tick.

@@ -3,6 +3,8 @@
 mod ctx;
 mod extract;
 mod input;
+pub mod access;
+pub mod machine;
 mod mode;
 mod ossm_mode;
 mod remote;

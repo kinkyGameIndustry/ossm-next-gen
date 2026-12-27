@@ -114,7 +114,7 @@ fn torque_handles_resistance() {
             panic!("expected {wanted:?}, saw {:?}", tracking::status());
         };
         let configure = |settings: Settings| assert!(tracking::configure(settings));
-        const BASE: Settings = Settings { output_pct: 50, ..Settings::DEFAULT };
+        const BASE: Settings = Settings { output_permille: 500, ..Settings::DEFAULT };
         // Default depth 0.5 and stroke 0.5: strokes between 0 and 110.5 mm
         let start = || async {
             patterns.update(PatternUpdate::Speed(0.2)).unwrap();
@@ -334,11 +334,11 @@ fn torque_handles_resistance() {
         start().await;
         wait_phase(Phase::Retry, 4000).await;
         assert_eq!(drive.torque.get(), 0.5);
-        configure(Settings { output_pct: 25, ..lower });
+        configure(Settings { output_permille: 250, ..lower });
         Timer::after_millis(150).await;
         assert_eq!(phase(), Phase::Retry);
         assert_eq!(drive.torque.get(), 0.25);
-        configure(Settings { output_pct: 75, ..lower });
+        configure(Settings { output_permille: 750, ..lower });
         Timer::after_millis(150).await;
         assert_eq!(drive.torque.get(), 0.25);
         stop().await;
@@ -465,7 +465,7 @@ fn torque_handles_resistance() {
         // ---- Torque off: patterns never read the encoder or limit the
         // output, whatever the Torque settings.
         tracking::set_enabled(false);
-        configure(Settings { output_pct: 20, give_mm: 40, attempts: 1, after: After::Pause, ..Settings::DEFAULT });
+        configure(Settings { output_permille: 200, give_mm: 40, attempts: 1, after: After::Pause, ..Settings::DEFAULT });
         for (i, pattern) in pattern_list().iter().enumerate() {
             if pattern.name == "None" {
                 continue;

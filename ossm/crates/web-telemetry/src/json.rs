@@ -8,13 +8,26 @@ use ossm::homing::{HomingInfo, HomingStatus};
 use ossm::{MotionPhase, MotionSample, MotionState};
 use pattern_engine::{EnginePhase, PatternState, pattern_list};
 
+use modes::machine::{self, FaultCode, Machine, MachineStatus, features};
+
 use crate::MachineInfo;
 
 /// Version of the message format. Incremented on breaking changes.
 pub const PROTOCOL_VERSION: u32 = 2;
 
-pub fn hello(info: &MachineInfo, control: bool) -> String {
-    let mut out = String::with_capacity(4096);
+/// What this firmware can do for WebSocket clients
+const FEATURES: u16 =
+    features::MACHINE | features::OPERATOR | features::MANUAL | features::TORQUE | features::PAIRING | features::TAKE_OVER
+        | features::NAME;
+
+/// The heap that `hello` takes, so it is not moved to twice as much while
+/// it is written
+pub const HELLO_CAPACITY: usize = 4096;
+
+/// `paired`: for an app with a key of its own, whether it may take control
+/// without asking.
+pub fn hello(info: &MachineInfo, control: bool, machine: &Machine, paired: Option<bool>) -> String {
+    let mut out = String::with_capacity(HELLO_CAPACITY);
     let _ = write!(
         out,
         r#"{{"type":"hello","protocol":{},"rateHz":{:.0},"minPosition":{:.1},"maxPosition":{:.1},"maxVelocity":{:.1},"maxAcceleration":{:.1},"control":{},"manual":true,"acceleration":true,"patterns":["#,
@@ -36,9 +49,22 @@ pub fn hello(info: &MachineInfo, control: bool) -> String {
         push_json_string(&mut out, pattern.description);
         out.push('}');
     }
+    let _ = write!(
+        out,
+        r#"],"device":{{"id":"{}","name":"{}"}},"session":"{:08x}","features":["#,
+        machine.id(),
+        machine.name(),
+        machine.boot(),
+    );
+    for (idx, name) in features::names(FEATURES).enumerate() {
+        let _ = write!(out, r#"{}"{}""#, if idx > 0 { "," } else { "" }, name);
+    }
     out.push(']');
+    if let Some(granted) = paired {
+        let _ = write!(out, r#","app":{{"granted":{}}}"#, granted);
+    }
     // The controlling client can change the control code (`code` message)
-    if crate::control::code_changeable() {
+    if paired.is_none() && crate::control::code_changeable() {
         out.push_str(r#","codeChange":true"#);
     }
     // What runs, and whether it can be updated over the network (see `update`)
@@ -72,6 +98,27 @@ pub fn hello(info: &MachineInfo, control: bool) -> String {
     out
 }
 
+/// Who answers, for apps that look for the machine (`GET /device`). No secrets:
+/// everyone on the network can ask.
+pub fn device<const N: usize>(machine: &Machine, version: &str, open: bool, out: &mut heapless::String<N>) {
+    out.clear();
+    let _ = write!(
+        out,
+        r#"{{"type":"device","id":"{}","name":"{}","protocol":{},"version":""#,
+        machine.id(),
+        machine.name(),
+        PROTOCOL_VERSION,
+    );
+    push_escaped(out, version);
+    let _ = write!(out, r#"","pairing":"{}"}}"#, if open { "open" } else { "closed" });
+}
+
+/// The machine got another name than `hello` said. A name has nothing to escape.
+pub fn name<const N: usize>(name: &machine::DeviceName, out: &mut heapless::String<N>) {
+    out.clear();
+    let _ = write!(out, r#"{{"type":"name","name":"{}","own":{}}}"#, name, name.1.is_some());
+}
+
 /// `torque`: the motor's current torque limit (0..1)
 pub fn motion<const N: usize>(sample: &MotionSample, torque: f32, out: &mut heapless::String<N>) {
     out.clear();
@@ -90,8 +137,8 @@ pub fn motion<const N: usize>(sample: &MotionSample, torque: f32, out: &mut heap
     );
     if let Some(feedback) = sample.feedback {
         out.pop();
-        let _ = write!(out, r#","measured":{:.2},"errorMm":{:.2},"recovering":{}"#,
-            feedback.position_mm, feedback.error_mm, feedback.recovering);
+        let _ = write!(out, r#","measured":{:.2},"errorMm":{:.2},"resistance":{:.0},"recovering":{}"#,
+            feedback.position_mm, feedback.error_mm, feedback.resistance * 100.0, feedback.recovering);
         if let Some(amps) = feedback.current_a {
             let _ = write!(out, r#","currentA":{:.3}"#, amps);
         }
@@ -128,22 +175,20 @@ pub fn status<const N: usize>(status: &Status, out: &mut heapless::String<N>) {
         HomingStatus::Homed => "homed",
         HomingStatus::Failed => "failed",
     };
-    let fault = match status.fault {
-        None => "null",
-        Some(Fault::MotorUnresponsive) => r#""motor_unresponsive""#,
-        Some(Fault::MotorPowerCycle) => r#""motor_power_cycle""#,
-        Some(Fault::Tracking) => r#""tracking""#,
-        Some(Fault::BoardSetup) => r#""board_setup""#,
-    };
+    // Not a failed homing: `homing` says that
+    let fault = FaultCode::from_parts(status.fault, HomingStatus::NotHomed);
+    let (quote, fault) = fault.map_or(("", "null"), |fault| ("\"", fault.name()));
     let _ = write!(
         out,
-        r#"{{"type":"status","motor":"{}","homing":"{}","homingCount":{},"homingMs":{},"homingKept":{},"fault":{},"torque":{:.2},"uptime":{},"clients":{},"control":"{}"}}"#,
+        r#"{{"type":"status","motor":"{}","homing":"{}","homingCount":{},"homingMs":{},"homingKept":{},"fault":{}{}{},"torque":{:.2},"uptime":{},"clients":{},"control":"{}"}}"#,
         motion_phase(status.motion.phase),
         homing,
         status.homing.count,
         status.homing.last_duration_ms,
         status.homing.kept,
+        quote,
         fault,
+        quote,
         status.motion.torque,
         status.uptime_ms / 1000,
         status.clients,
@@ -188,6 +233,33 @@ pub fn status<const N: usize>(status: &Status, out: &mut heapless::String<N>) {
         }
         let _ = out.push_str("}}");
     }
+}
+
+/// What the machine is doing and who operates it, see `docs/device-link.md`.
+/// `boot`: of this start of the machine; `seq` counts up within the
+/// connection; `you`: the operator is the client this goes to.
+pub fn machine<const N: usize>(status: &MachineStatus, boot: u32, seq: u32, you: bool, out: &mut heapless::String<N>) {
+    out.clear();
+    let _ = write!(
+        out,
+        r#"{{"type":"machine","session":"{:08x}","seq":{},"state":"{}","moving":{},"homed":{},"fault":"#,
+        boot, seq, status.state.name(), status.moving, status.homed,
+    );
+    let _ = match status.fault {
+        Some(fault) => write!(out, r#""{}""#, fault.name()),
+        None => write!(out, "null"),
+    };
+    let _ = write!(
+        out,
+        r#","operator":"{}","you":{},"pattern":{}}}"#,
+        machine::operator_name(status.operator), you, status.pattern,
+    );
+}
+
+/// An error, with the name of the result as `code`.
+pub fn error<const N: usize>(message: &str, code: machine::CommandResult, out: &mut heapless::String<N>) {
+    out.clear();
+    let _ = write!(out, r#"{{"type":"error","message":"{}","code":"{}"}}"#, message, code.name());
 }
 
 /// The safety limits in force, fractions of the machine's maxima
@@ -240,9 +312,49 @@ pub fn preset<const N: usize>(slot: usize, preset: &Option<crate::presets::Snaps
         out,
         r#"{{"type":"preset","slot":{},"pattern":{},"depth":{:.3},"stroke":{:.3},"speed":{:.3},"sensation":{:.3},"torque":{},"tracking":{{"output":{},"accel":{},"error":{},"give":{},"hold":{},"attempts":{},"gspeed":{},"rspeed":{},"rforce":"{}","after":"{}","creep":{},"detect":{}}}}}"#,
         slot, p.pattern, p.depth, p.stroke, p.speed, p.sensation, p.torque,
-        t.output_pct, t.acceleration_mm_s2, t.error_mm, t.give_mm, t.hold_ms, t.attempts,
+        ossm::tracking::output_to_force(t.output_permille), t.acceleration_mm_s2, t.error_mm, t.give_mm, t.hold_ms, t.attempts,
         t.give_speed_mm_s, t.retry_speed_mm_s, t.retry_force.name(), t.after.name(), t.creep_mm, t.detect_ms,
     );
+}
+
+/// Motor tuning: the settings, and what the machine made of them.
+/// `rates` is empty when the update rate is fixed, and `own` (the drive's own
+/// gains) and `now` are `null` when there are none to tune.
+pub fn tuning<const N: usize>(
+    s: &ossm::tuning::Settings,
+    status: &ossm::tuning::Status,
+    saved: Option<ossm::tuning::Settings>,
+    out: &mut heapless::String<N>,
+) {
+    out.clear();
+    let ff = s.feedforward_pct.map_or(-1, i16::from);
+    let _ = write!(
+        out,
+        r#"{{"type":"tuning","rate":{},"soft":{},"accel":{},"ff":{},"speedP":{},"speedI":{},"positionP":{},"rates":["#,
+        s.rate_hz, s.softness_pct, s.acceleration, ff, s.speed_p_pct, s.speed_i_pct, s.position_p_pct,
+    );
+    if status.rate_supported {
+        for (idx, rate) in ossm::tuning::RATES_HZ.iter().enumerate() {
+            let _ = write!(out, "{}{}", if idx > 0 { "," } else { "" }, rate);
+        }
+    }
+    let _ = write!(
+        out,
+        r#"],"rateNow":{},"tooFast":{},"ramp":{},"failed":{},"reply":"{}","stored":"{}""#,
+        status.rate_hz, status.too_fast, status.ramp, status.failed, status.reply.name(),
+        match saved {
+            None => "none",
+            Some(saved) if saved == *s => "same",
+            Some(_) => "other",
+        },
+    );
+    for (name, gains) in [("own", status.own), ("now", status.now)] {
+        let _ = match gains {
+            Some(g) => write!(out, r#","{}":[{},{},{}]"#, name, g.speed_p, g.speed_i, g.position_p),
+            None => write!(out, r#","{}":null"#, name),
+        };
+    }
+    let _ = out.push('}');
 }
 
 /// Torque settings and where it is in handling resistance. `speed` and
@@ -250,7 +362,7 @@ pub fn preset<const N: usize>(slot: usize, preset: &Option<crate::presets::Snaps
 fn tracking<const N: usize>(cfg: &ossm::tracking::Settings, status: &ossm::tracking::Status, out: &mut heapless::String<N>) {
     let _ = write!(out,
         r#","tracking":{{"on":{},"output":{},"speed":{},"accel":{},"error":{},"stall":{},"give":{},"hold":{},"attempts":{},"gspeed":{},"rspeed":{},"rforce":"{}","after":"{}","creep":{},"detect":{},"phase":"{}","attempt":{},"limit":"#,
-        ossm::tracking::enabled(), cfg.output_pct, cfg.retry_speed_mm_s, cfg.acceleration_mm_s2, cfg.error_mm, cfg.detect_ms,
+        ossm::tracking::enabled(), ossm::tracking::output_to_force(cfg.output_permille), cfg.retry_speed_mm_s, cfg.acceleration_mm_s2, cfg.error_mm, cfg.detect_ms,
         cfg.give_mm, cfg.hold_ms, cfg.attempts, cfg.give_speed_mm_s, cfg.retry_speed_mm_s,
         cfg.retry_force.name(), cfg.after.name(), cfg.creep_mm, cfg.detect_ms,
         status.phase.name(), status.attempt);
@@ -258,6 +370,30 @@ fn tracking<const N: usize>(cfg: &ossm::tracking::Settings, status: &ossm::track
         Some(mm) => write!(out, "{:.1}}}", mm),
         None => write!(out, "null}}"),
     };
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use ossm::tuning::{Gains, Settings, Status};
+
+    #[test]
+    fn tuning_fits_in_a_message() {
+        let settings = Settings { feedforward_pct: Some(98), softness_pct: 100, speed_i_pct: 400, ..Settings::NEUTRAL };
+        let gains = Some(Gains { speed_p: 10_000, speed_i: 2_000, position_p: 30_000 });
+        let status = Status { rate_supported: true, rate_hz: 200, ramp: 60_098, own: gains, now: gains, ..Status::default() };
+        let mut out: heapless::String<448> = heapless::String::new();
+        super::tuning(&settings, &status, Some(Settings::DEFAULT), &mut out);
+        assert_eq!(
+            out.as_str(),
+            concat!(
+                r#"{"type":"tuning","rate":100,"soft":100,"accel":50000,"ff":98,"speedP":100,"speedI":400,"positionP":100,"#,
+                r#""rates":[100,200],"rateNow":200,"tooFast":false,"ramp":60098,"failed":false,"reply":"unknown","stored":"other","#,
+                r#""own":[10000,2000,30000],"now":[10000,2000,30000]}"#
+            )
+        );
+        super::tuning(&Settings::DEFAULT, &Status::default(), None, &mut out);
+        assert!(out.ends_with(r#""own":null,"now":null}"#) && out.contains(r#""ff":-1"#) && out.contains(r#""rates":[]"#));
+    }
 }
 
 #[cfg(test)]
@@ -352,5 +488,176 @@ mod escape_tests {
         let mut out: heapless::String<64> = heapless::String::new();
         super::push_escaped(&mut out, "a\"b\\c\nd\te");
         assert_eq!(out.as_str(), r#"a\"b\\c\nd\u0009e"#);
+    }
+}
+
+/// Against the shared examples of the contract, `docs/device-link/messages.json`.
+#[cfg(test)]
+mod device_link_tests {
+    use std::string::String;
+    use std::vec::Vec;
+
+    use modes::machine::{App, Client, CommandResult, FaultCode, Machine, MachineState, MachineStatus};
+    use ossm::fault::Fault;
+    use ossm::homing::HomingStatus;
+
+    /// The examples without the white space between values: as they are sent.
+    fn examples() -> String {
+        let mut in_string = false;
+        include_str!("../../../../docs/device-link/messages.json")
+            .chars()
+            .filter(|c| {
+                in_string ^= *c == '"';
+                in_string || !c.is_whitespace()
+            })
+            .collect()
+    }
+
+    /// Every flat example that starts like this.
+    fn flat<'a>(examples: &'a str, start: &str) -> Vec<&'a str> {
+        examples.match_indices(start).map(|(at, _)| &examples[at..=at + examples[at..].find('}').unwrap()]).collect()
+    }
+
+    /// Every value the machine can put in the message.
+    fn statuses() -> Vec<MachineStatus> {
+        let web = |app| Some(Client::Web { id: 0, app });
+        let operators = [None, Some(Client::M5([0; 6])), Some(Client::Ble), web(App::Viewer), web(App::Ost), web(App::Other)];
+        let faults = [Fault::MotorUnresponsive, Fault::MotorPowerCycle, Fault::BoardSetup, Fault::Tracking]
+            .map(|fault| FaultCode::from_parts(Some(fault), HomingStatus::NotHomed));
+        let homing_failed = FaultCode::from_parts(None, HomingStatus::Failed);
+        let states = [MachineState::Ready, MachineState::Homing, MachineState::Active, MachineState::Paused, MachineState::Fault];
+        let mut all = Vec::new();
+        for state in states {
+            for fault in faults.into_iter().chain([homing_failed, None]) {
+                for operator in operators {
+                    for bits in 0..4 {
+                        for pattern in [0, 7, 255] {
+                            all.push(MachineStatus { state, moving: bits & 1 != 0, homed: bits & 2 != 0, fault, operator, pattern });
+                        }
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn the_shared_example_messages() {
+        let examples = examples();
+        let mut found = 0;
+        for example in flat(&examples, r#"{"type":"machine""#) {
+            // An operator of a later version is not one of ours
+            if example.contains(r#""operator":"watch""#) {
+                continue;
+            }
+            let seq = if example.contains(r#""seq":41"#) { 41 } else { 1 };
+            let ours = statuses().iter().any(|status| {
+                [false, true].into_iter().any(|you| {
+                    let mut out: heapless::String<448> = heapless::String::new();
+                    super::machine(status, 0x9f3c_21a7, seq, you, &mut out);
+                    out == example
+                })
+            });
+            assert!(ours, "{example}");
+            found += 1;
+        }
+        assert!(found >= 7, "{found}");
+    }
+
+    #[test]
+    fn the_example_of_the_contract_byte_for_byte() {
+        let status = MachineStatus {
+            state: MachineState::Active,
+            moving: true,
+            homed: true,
+            fault: None,
+            operator: Some(Client::Web { id: 2, app: App::Ost }),
+            pattern: 7,
+        };
+        let mut out: heapless::String<448> = heapless::String::new();
+        super::machine(&status, 0x9f3c_21a7, 41, true, &mut out);
+        assert_eq!(
+            out.as_str(),
+            r#"{"type":"machine","session":"9f3c21a7","seq":41,"state":"active","moving":true,"homed":true,"fault":null,"operator":"ost","you":true,"pattern":7}"#
+        );
+        // Leading zeros stay
+        super::machine(&status, 0x2a, 1, true, &mut out);
+        assert!(out.contains(r#""session":"0000002a""#));
+    }
+
+    #[test]
+    fn the_largest_messages_fit() {
+        for status in statuses() {
+            let mut out: heapless::String<448> = heapless::String::new();
+            super::machine(&status, u32::MAX, u32::MAX, false, &mut out);
+            assert!(out.ends_with('}') && out.len() < 224, "{out}");
+        }
+        for code in [
+            CommandResult::Rejected, CommandResult::Invalid, CommandResult::Unsupported, CommandResult::Fault,
+            CommandResult::NotInControl, CommandResult::StaleSession, CommandResult::NotPaired,
+        ] {
+            for message in ["not in control", "unknown message", "unknown pattern", "command rejected"] {
+                let mut out: heapless::String<96> = heapless::String::new();
+                super::error(message, code, &mut out);
+                assert!(out.ends_with("\"}"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn hello_tells_which_machine_this_is() {
+        let info = crate::MachineInfo {
+            min_position_mm: 10.0,
+            max_position_mm: 190.0,
+            max_velocity_mm_s: 600.0,
+            max_acceleration_mm_s2: 20000.0,
+            update_interval_secs: 0.01,
+        };
+        let machine = Machine::new();
+        machine.identify([0x24, 0x58, 0x7c, 0x7c, 0x42, 0xab], 0x9f3c_21a7);
+        let hello = super::hello(&info, true, &machine, None);
+        let examples = examples();
+        // Up to the patterns, and what follows them
+        let start = examples.find(r#"{"type":"hello""#).unwrap();
+        let end = start + examples[start..].find('[').unwrap();
+        assert!(hello.starts_with(&examples[start..end]), "{hello}");
+        let device = &examples[examples.find(r#","device":"#).unwrap()..];
+        // Features are only added
+        let device = &device[..device.find(']').unwrap()];
+        assert!(device.starts_with(r#","device":{"id":"24587c7c42ab","name":"OSSM 42AB"},"session":"9f3c21a7","features":["machine","#));
+        assert!(hello.contains(device), "{hello}");
+        // An app with its own key, and one that may control
+        for (paired, text) in [(false, r#","app":{"granted":false}"#), (true, r#","app":{"granted":true}"#)] {
+            let hello = super::hello(&info, true, &machine, Some(paired));
+            assert!(hello.contains(text) && !hello.contains("codeChange"), "{hello}");
+        }
+        let mut out: heapless::String<224> = heapless::String::new();
+        super::device(&machine, "2.5.0-test.17", false, &mut out);
+        assert_eq!(out.as_str(), r#"{"type":"device","id":"24587c7c42ab","name":"OSSM 42AB","protocol":2,"version":"2.5.0-test.17","pairing":"closed"}"#);
+        // With room for the firmware, the last panic and the tag
+        assert!(hello.len() + 600 < super::HELLO_CAPACITY, "{}", hello.len());
+    }
+
+    #[test]
+    fn the_shared_example_errors() {
+        let examples = examples();
+        let errors = flat(&examples, r#"{"type":"error""#);
+        assert!(errors.len() >= 4);
+        for expected in errors {
+            let ours = [
+                ("not in control", CommandResult::NotInControl),
+                ("unknown message", CommandResult::Unsupported),
+                ("unknown pattern", CommandResult::Invalid),
+                ("command rejected", CommandResult::Rejected),
+            ];
+            assert!(
+                ours.into_iter().any(|(message, code)| {
+                    let mut out: heapless::String<96> = heapless::String::new();
+                    super::error(message, code, &mut out);
+                    out == expected
+                }),
+                "{expected}"
+            );
+        }
     }
 }

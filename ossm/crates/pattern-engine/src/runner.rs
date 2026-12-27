@@ -7,7 +7,7 @@ use log::info;
 use ossm::{MotionCommand, MotionPhase, MotionSender, StateResponse};
 
 use crate::AnyPattern;
-use crate::engine::{EnginePhase, PatternEngine};
+use crate::engine::{EVENT_QUEUE_DEPTH, EnginePhase, PatternEngine};
 use crate::input::{PatternEvent, PatternState};
 use crate::pattern::{Pattern, PatternCtx};
 
@@ -252,6 +252,13 @@ impl PatternRunner {
                             }
                         };
 
+                        // Decided here, after every event before it
+                        let result = match result {
+                            Either3::Second(PatternEvent::Select(_)) if paused => continue,
+                            Either3::Second(PatternEvent::Select(next)) => Either3::Second(PatternEvent::Play(next)),
+                            other => other,
+                        };
+
                         match result {
                             Either3::Third(()) => {
                                 paused = true;
@@ -282,7 +289,7 @@ impl PatternRunner {
                                 break;
                             }
                             Either3::Second(event) => match event {
-                                PatternEvent::Pause if !paused => {
+                                PatternEvent::Pause => {
                                     if !pause_motion(motion).await {
                                         log::error!("Pause failed, stopping engine");
                                         stop_motor(motion).await;
@@ -290,8 +297,10 @@ impl PatternRunner {
                                         store_and_publish(engine, EnginePhase::Idle);
                                         break;
                                     }
-                                    paused = true;
-                                    store_and_publish(engine, EnginePhase::Paused(idx));
+                                    if !paused {
+                                        paused = true;
+                                        store_and_publish(engine, EnginePhase::Paused(idx));
+                                    }
                                 }
                                 PatternEvent::Resume if paused && switched => {
                                     if !restart_with_torque(engine, motion, torque, idx, &mut state).await {
@@ -388,12 +397,11 @@ async fn restart_with_torque(
     true
 }
 
-/// Decelerate the motor if it is mid-move. Between moves there is nothing
-/// to stop, which the controller reports as an invalid transition; only a
-/// fault counts as failure.
+/// Decelerate the motor if it is mid-move. Between moves the controller holds
+/// back the next one, which may be handed over already. An invalid transition
+/// means there is nothing to stop; only a fault counts as failure.
 async fn pause_motion(motion: &MotionSender) -> bool {
-    motion.state().phase != MotionPhase::Moving
-        || motion.pause().await != StateResponse::Fault
+    motion.pause().await != StateResponse::Fault
 }
 
 /// Publishes [`EnginePhase::Idle`] when a run's future is dropped, so
@@ -421,10 +429,27 @@ fn store_and_publish(engine: &PatternEngine, phase: EnginePhase) {
         .publish_immediate(phase);
 }
 
-/// Take the next event. A stop also brings speed back to 0, so the next
-/// play starts still.
+/// Take the next event. When a stop is queued behind it, that stop: a start
+/// from before it is not carried out first. A stop also brings speed back to
+/// 0, so the next play starts still.
 async fn next_event(engine: &PatternEngine) -> PatternEvent {
-    let event = engine.events.receive().await;
+    let mut event = engine.events.receive().await;
+    let mut later = [None; EVENT_QUEUE_DEPTH];
+    for i in 0..EVENT_QUEUE_DEPTH {
+        let Ok(next) = engine.events.try_receive() else { break };
+        if matches!(next, PatternEvent::Pause | PatternEvent::Stop) {
+            later = [None; EVENT_QUEUE_DEPTH];
+            // Stop also switches the motor off, so a Pause does not replace it
+            if event != PatternEvent::Stop {
+                event = next;
+            }
+        } else {
+            later[i] = Some(next);
+        }
+    }
+    for next in later.into_iter().flatten() {
+        let _ = engine.events.try_send(next);
+    }
     if event == PatternEvent::Stop {
         engine.state.sender().send_modify(|state| {
             if let Some(state) = state {
@@ -447,7 +472,8 @@ async fn handle_event<const N: usize>(
             RunnerState::Homing(_) => log::warn!("Ignoring Play command while homing"),
             _ => set_state(engine, state, RunnerState::Playing(idx)),
         },
-        PatternEvent::Play(_) => {}
+        // Nothing plays, so there is nothing to change over
+        PatternEvent::Play(_) | PatternEvent::Select(_) => {}
         PatternEvent::Stop => {
             if motion.disable().await == StateResponse::Fault {
                 log::error!("Board fault during disable");
@@ -629,7 +655,7 @@ async fn stop_motor(motion: &MotionSender) {
 async fn resume_when_paused(motion: &MotionSender) -> bool {
     for _ in 0..20 {
         match motion.state().phase {
-            MotionPhase::Paused => return motion.resume().await == StateResponse::Completed,
+            MotionPhase::Paused | MotionPhase::Ready => return motion.resume().await == StateResponse::Completed,
             MotionPhase::Stopping => embassy_time::Timer::after(PAUSE_RETRY_INTERVAL).await,
             _ => return true,
         }

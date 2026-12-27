@@ -63,22 +63,27 @@ after the restart.
 ### From The M5 Remote
 
 With the [M5 remote fork](https://github.com/kinkyGameIndustry/OSSM-M5-Remote/tree/home-wifi-channel#with-ossm-rs-all-patterns-home-wifi-live-viewer-optional)
-the remote chooses: tick *WiFi* in its settings and press Save to send the network to the machine,
-untick it for direct. The network is set up on the remote (from a phone, or in
-`src/wifi_secrets.h`). The remote stays on the same network, so ESP-NOW keeps working on the
-router's channel. It also reads the machine's pattern list (so it offers every pattern) and shows
-the viewer address with the access key and the control code as a QR code.
+the user adds the network once, with a phone, on the remote. The remote tries it, asks the machine to get
+ready, sends it over the encrypted service below and waits until the machine answers on the new network.
+Later the remote can change both to direct and back, or make both forget the network. The remote follows
+the machine's channel, so ESP-NOW keeps working. It also reads the machine's pattern list (so it offers
+every pattern) and shows the viewer address with the access key and the control code as a QR code.
 
-| 1. Tick WiFi, Save | 2. Paired, sent | 3. Connected | 4. Viewer QR code |
+| 1. Add WiFi, with a phone | 2. The machine gets it | 3. Connected | 4. Viewer QR code |
 |---|---|---|---|
-| <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/03-direct.png" width="180"> | <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/07-joining.png" width="180"> | <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/08-connected.png" width="180"> | <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/11-viewer-qr.png" width="180"> |
-| While Bluetooth setup is available | Encrypted before the password is sent | The viewer address | Opens the viewer with control |
+| <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/12-wifi-setup.png" width="180"> | <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/13c-progress-send.png" width="180"> | <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/13f-progress-done.png" width="180"> | <img src="https://raw.githubusercontent.com/kinkyGameIndustry/OSSM-M5-Remote/home-wifi-channel/image/wifi/11-viewer-qr.png" width="180"> |
+| The remote's own setup network | Encrypted before the password is sent | After the machine's answer | Opens the viewer with control |
+
+The remote asks for this with [ESP-NOW commands](device-link.md#setting-up-the-wifi), so there is no
+two-minute window to catch: a machine on a working home WiFi restarts with Bluetooth on, for 3 minutes. It only does
+so at standstill and for a remote that proves that it knows the access key, or in the first two
+minutes after switching on.
 
 See the remote's README for every step.
 
 Both setup methods require Bluetooth to be active and the machine to be stationary.
-The setup window lasts two minutes from startup and stays open while there is no working
-home Wi-Fi. The encryption requirements below apply to the OSSM BLE service.
+Without a remote's request the setup window lasts two minutes from startup and stays open while there is no
+working home Wi-Fi. The encryption requirements below apply to the OSSM BLE service.
 
 Any BLE client can do the same with the OSSM BLE service (`522b443a-4f53-534d-0001-420badbabe69`):
 
@@ -96,9 +101,13 @@ Writes are rejected with:
 - *Write Not Permitted* while moving or outside the setup window
 - *Value Not Allowed* for an invalid value
 
-The machine applies the new mode and saves it in flash. If home Wi-Fi is unreachable
-for 30 seconds at startup or after a connection loss, it reports `home:unavailable`,
-switches ESP-NOW to channel 1 and enables Bluetooth. The saved network remains in flash.
+A new network is a trial of up to 40 seconds. It is saved in flash once the machine has an address on it, so
+a wrong password or a power cut leaves the settings that worked. If it does not work the machine
+reports `home:unavailable` for 3 seconds and goes back to what it did before. Direct is applied and saved at once;
+the network is remembered, so the M5 remote can go back to it without the password.
+
+If the saved Wi-Fi is unreachable for 30 seconds at startup or after a connection loss, it reports
+`home:unavailable`, switches ESP-NOW to channel 1 and enables Bluetooth. The saved network remains in flash.
 The firmware retries it every two minutes while stationary.
 
 On the OSSM Alt Edition the RGB status LED shows these states as short cyan blips over the
@@ -155,7 +164,7 @@ Everything on the WebSocket is protected:
 
 | Threat | Protection |
 |---|---|
-| Someone else on the network connects | Needs the **access key** (32 random bytes). Without it the machine closes the connection (code `4001`) after a 1 s delay |
+| Someone else on the network connects | Needs the **access key** (32 random bytes), or the key of a [paired app](#paired-apps). Without it the machine closes the connection (code `4001`) after a 1 s delay |
 | Someone reads the traffic (e.g. a shared network) | Every message is **encrypted** (ChaCha20-Poly1305). The key itself is never sent |
 | Someone changes or injects messages | Every message is **authenticated**; one that does not decrypt ends the connection |
 | Recorded traffic is replayed | Fresh random salts per connection, and a message counter per direction |
@@ -181,8 +190,22 @@ The viewer remembers the key after a successful encrypted handshake and removes 
 fragment from the address bar. The pairing helper leaves PIN storage off by default.
 Direct M5 links with a PIN retain automatic sign-in. **Settings → Forget pairing**
 clears both credentials in this browser without changing the machine. To rotate the
-key, erase the flash (`espflash
+key, choose **New access key** on the M5 remote (2.7.2 and later), erase the flash (`espflash
 erase-flash`) and flash again, or build with another `OSSM_WS_KEY`.
+
+### Paired Apps
+
+An app such as OSSM Streaming Tools does not need the access key. The user opens **Settings → Add-ons → Connect OST** on the M5 remote, compares
+six digits on both screens and allows the app. It then has a key of its own, which can be forgotten without touching the others.
+
+- A paired app only watches. It asks for control, and the user allows that on the remote. The control code works as well.
+- The machine remembers 8 apps, over restarts and firmware updates. It lets one in only while it stands still, for one attempt
+  in 2 minutes, and a request expires after 60 seconds.
+- **New access key** on the remote replaces the shared key and the control code and leaves the paired apps as they are. A build with
+  `OSSM_WS_KEY` refuses that.
+- The app proves its key in the same handshake, with `"client":"<app>"` added.
+
+The messages, the cryptography and test values are in [Device Link](device-link.md#pairing-over-the-websocket). Not tested on hardware yet.
 
 ### Handshake
 
@@ -254,6 +277,12 @@ peak velocity, acceleration and sample rate. The fourth slider is named after wh
 Sensation does in the selected pattern, for example **Steps** (Deeper),
 **Pause length** (Stop'n'Go). In Simple Stroke it has no effect and appears dimmed.
 
+Three things are shown apart: the connection and who operates the machine at the top, next to
+the machine's name, and what the machine does above the graph. **Status unknown** means that the
+last report is older than 3 seconds or that none came yet: the machine may be moving. **Start**,
+**Pause** and the settings then wait, **Stop** keeps working while connected. After a
+reconnect nothing starts by itself, and settings from before it are not sent.
+
 ![Live mode](images/websocket-telemetry/1-live.png)
 
 ### 2. Units And Series
@@ -309,14 +338,21 @@ random access key; `--key` and `--code` fix them:
 Access key: BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc
 Viewer:      http://localhost:8080/#key=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc
 With control: http://localhost:8080/#key=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc&code=123456
-``` Alternatively flash a build with the simulated motor:
+```
+
+While it runs, `/mock` URLs cause what is hard to cause by hand, such as a silent machine
+(`/mock?stale=4`), a lost connection or an M5 remote; `--old-firmware` leaves out the
+[device link](device-link.md). The top of the script lists them. `node scripts/test-live.cjs`
+(with Playwright) uses them to check the viewer.
+
+Alternatively flash a build with the simulated motor:
 `just flash ossm-alt sim`.
 
 ## Protocol
 
 Connect to `ws://<ip>/ws` (or `ws://ossm.local/ws`) and do the [handshake](#handshake). After
-that every message is JSON, encrypted in a binary frame. The machine sends `hello`, `motion`,
-`state` and `status`; messages from the client are described under [Control](#control).
+that every message is JSON, encrypted in a binary frame. The machine sends `hello`, `machine`,
+`motion`, `state` and `status`; messages from the client are described under [Control](#control).
 
 ### `hello`
 
@@ -351,7 +387,24 @@ Sent once, right after connecting.
 | `codeChange`      | `true` when the controlling client can change the code (`code` message, 2.2.0 and later) |
 | `patterns`        | All patterns. `idx` matches `pattern` in the `state` message  |
 | `firmware`        | The running firmware (2.1.0 and later): `version`, `variant` (the board, e.g. `waveshare`), `update` (`true` when it can be updated over WiFi), `capacity` (largest update image in bytes) and `rolledBack` (`true` once, after an update that did not start properly sent the machine back to this firmware). See [Firmware Updates](#firmware-updates) |
+| `device`          | `id` (the chip's MAC address) and `name` of this machine, e.g. `OSSM 42AB`, or the name the user gave it, see [Device Link](device-link.md#identity) |
+| `session`         | 8 hex digits, different after every start of the machine      |
+| `features`        | What the firmware supports, e.g. `["machine","operator"]`, see [Features](device-link.md#features). Missing in older firmware |
 | `lastPanic`       | Only after a crash: `message` (with the code location) and `backtrace` (return addresses; decode with `xtensa-esp32s3-elf-addr2line -e` and the firmware ELF) of the panic that restarted the machine |
+
+### `machine`
+
+What the machine does and who operates it, in one message. Only when `features` has `machine`.
+Sent directly after `hello` (a `state` follows it), when it changes, and at least every second.
+
+```json
+{"type":"machine","session":"9f3c21a7","seq":41,"state":"active","moving":true,"homed":true,"fault":null,"operator":"ost","you":true,"pattern":7}
+```
+
+`state` is `ready`, `homing`, `active`, `paused` or `fault`; `operator` is `free`, `m5`, `ble`,
+`viewer`, `ost` or `app`, and `you` tells whether that is this connection. Show the state as
+unknown when the last message is older than 3 seconds. [Device Link](device-link.md) has the exact
+meaning, and how to derive the same from `status` and `state` with older firmware.
 
 ### `bootlog`
 
@@ -386,7 +439,8 @@ the motor in that update. The motor follows it closely.
 | `target`       | mm    | Where the current move is heading                                                 |
 | `torque`       | 0..1  | Last applied output limit, zero when disabled |
 | `measured` | mm | Optional absolute drive position at the start of the tick, in the same coordinates as `position` |
-| `errorMm` | mm | Previous position command minus the measured position |
+| `errorMm` | mm | Previous position command minus the measured position. Grows with speed: a drive only moves because it is behind |
+| `resistance` | % | With Torque on: 0 when the rod moves freely, 100 when Torque reacts. Without the distance the rod trails by moving |
 | `currentA` | A | Drive supply current, only sampled in Torque while paused |
 | `recovering` | boolean | The normal trajectory is suspended during catch-up |
 | `w`            | µs    | Real time the sample was taken. Steps larger than 10 ms show the loop running late |
@@ -462,7 +516,8 @@ Open **Debug** to see the machine status.
 
 ## Control
 
-After the encrypted handshake, a client can request control with a six-digit code.
+After the encrypted handshake, a client can request control with a six-digit code. A [paired app](#paired-apps) can
+ask for it on the M5 remote instead.
 The startup log prints `Control code`. Paired clients can read it over the encrypted
 OSSM BLE service while Bluetooth is available. The M5 viewer QR code can carry both
 credentials in the URL fragment (`#key=<key>&code=<code>`).
@@ -492,18 +547,21 @@ can finish moving to and hold. See [manual control](../README.md#move-the-rod-wi
 
 ### Rules
 
-- **One client** controls at a time; others get `busy`.
+- **One client** controls at a time; others get `busy`. That also counts for M5 remotes and Bluetooth, see
+  [One operator](device-link.md#one-operator). With `"take":true` a client
+  [takes over](device-link.md#taking-over): the machine pauses, the other one gets
+  `{"type":"control","state":"taken","by":"viewer"}` and does not ask for control again by itself.
 - **Heartbeat**: the controlling client must send a message at least every 2 seconds (e.g.
   `ping` every 500 ms). If it goes quiet, or disconnects, **the machine pauses** (it stops moving
   but stays homed, so `resume` continues) and the client loses control
   (`{"type":"control","state":"lost"}`). The viewer takes control back by itself.
 - Every wrong code waits 1 second; after 3 wrong codes the connection is closed.
 - **Stop for everyone**: any client with the access key can send `stop`, also without control
-  (a second phone, or the viewer before it is unlocked). The viewer shows **Stop** whenever the
-  machine runs.
-- **Release**: `{"type":"release"}` gives up control and leaves the machine as it is (a running
-  pattern keeps running). Answer: `{"type":"control","state":"released"}`. Only going quiet or
-  disconnecting pauses the machine.
+  (a second phone, or the viewer before it is unlocked). The viewer shows **Stop** unless it is
+  still locked and the machine is known to stand still.
+- **Release**: `{"type":"release"}` gives up control. The machine pauses first, so nothing moves
+  without an operator. Answer: `{"type":"control","state":"released"}`. Two exceptions keep it running: a connection
+  that belongs to an M5 remote, and a client that did not say what it is (`client`).
 - Settings are limited to their ranges by the pattern engine, and the motion controller enforces
   the machine's motion limits and the [safety limits](#safety-limits), as for every remote.
 - On boards with an RGB status LED (OSSM Alt Edition), the LED **breathes** in the machine's color
@@ -513,14 +571,15 @@ can finish moving to and hold. See [manual control](../README.md#move-the-rod-wi
 
 | Message | |
 |---|---|
-| `{"type":"auth","code":"042137"}` | Take control. Answer: `{"type":"auth","ok":true}`, or `ok:false` with `reason` `code`, `busy` or `disabled` |
+| `{"type":"auth","code":"042137"}` | Take control. Answer: `{"type":"auth","ok":true}`, or `ok:false` with `reason` `code`, `busy`, `disabled` or `moving` (it did not stand still in time to take over). `"take":false` asks only when nobody operates, `"take":true` takes over: send that only because the user pressed something. `"client":"viewer"` or `"client":"ost"` (OSSM Streaming Tools) says which app this is, for the [operator](device-link.md#operator); any other app leaves it out |
 | `{"type":"ping"}` | Keeps control (any message does) |
 | `{"type":"play","pattern":7}` | Play a pattern (`idx` from `hello`), also to switch patterns |
 | `{"type":"pause"}`, `{"type":"resume"}` | |
 | `{"type":"stop"}` | Stop. Also allowed without control |
-| `{"type":"release"}` | Give up control; the machine goes on as it is. Answer: `{"type":"control","state":"released"}` |
+| `{"type":"release"}` | Give up control; the machine pauses (see [Rules](#rules)). Answer: `{"type":"control","state":"released"}` |
 | `{"type":"preset","slot":2,"pattern":3}` | Save what runs now (depth, stroke, speed, sensation and the Torque settings) with pattern 3 as preset `slot` 0–5, see [Presets](#presets). `{"type":"preset","slot":2,"clear":true}` empties it. Answer: `{"type":"preset","ok":true}`, or `ok:false` with `reason` `invalid` or `store_failed` |
 | `{"type":"limits","speed":0.5,"depth":0.8,"stroke":0.6,"acceleration":0.3}` | Safety limits, any of them, see [Safety limits](#safety-limits). Answer: `{"type":"limits","ok":true}`, or `ok:false` with `reason` `invalid`, `moving` or `store_failed` |
+| `{"type":"name","name":"Bedroom"}` | The machine's [name](device-link.md#identity): up to 20 printable ASCII characters without `"` and `\`; `""` brings the usual one back. Also while moving. Kept across restarts and updates. In the viewer: **Settings → Name of the OSSM**. Answer: `{"type":"name","ok":true}`, or `ok:false` with `reason` `invalid` |
 | `{"type":"move","position":0.42}` | Move to a position (fraction of the range, 0–1) and hold it: manual control. The position is kept within the set depth and stroke (`depth - stroke` to `depth`), the range patterns move in. Stops a pattern; homes first if needed. Uses the current speed (at least 2% of the max velocity). A new position replaces the target of the move in progress right away, so the machine follows a drag smoothly (at most 10 updates per second are passed on). `play` returns to a pattern, `pause` stops following. The state then shows `"engine":"manual"` |
 | `{"type":"set","speed":0.5,"depth":0.8,"stroke":0.4,"sensation":-0.2}` | Any of these: speed, depth, stroke 0..1, sensation -1..1 (same as in `state`) |
 | `{"type":"torque","on":true}` | Torque on or off, for every pattern (from version 2.4.0). A pattern that plays starts over with it; while paused, on Resume. Answer: `{"type":"torque","ok":true}`. Kept with the last settings |
@@ -542,11 +601,15 @@ Settings of the `tracking` message (defaults = the viewer's "Balanced" profile):
 | `after` | `shorter`, `reverse`, `pause` | `shorter` | After the last retry: turn 5 mm before the blocked point from now on, reverse, or pause the pattern |
 | `creep` | 0–10 mm | 0 | With `shorter`: move the turn point this much further each stroke until the full stroke is back |
 | `detect` | 100–1000 ms | 300 | Time without progress that counts as blocked |
-| `output` | 5–100% | 100 | Force: the motor output of every move while Torque is on |
+| `output` | 1–100% | 100 | Force of every move while Torque is on: 12 to 50% motor output |
 | `accel` | 50–300 mm/s² | 100 | Acceleration while giving way, retrying and catching up |
 | `error` | 2–10 mm | 6 | Position error that starts the check for resistance |
 
-Without control, commands are answered with `{"type":"error","message":"not in control"}`, except
+A command that is not applied is answered with an `error`. Its `code` is for apps, one of the
+[results](device-link.md#results); older firmware sends only `message`.
+
+Without control, commands are answered with
+`{"type":"error","message":"not in control","code":"not_in_control"}`, except
 `stop`, which works for everyone, and `move`, which is ignored silently (a client that just lost
 control may still send many).
 
@@ -577,7 +640,52 @@ The controlling client changes them with the `limits` message. Lowering a limit 
 allowed and applies from the next move. Raising one needs the machine to stand still: no
 pattern or manual control running (`reason` `moving` otherwise). The machine keeps the limits
 across restarts and firmware updates; a change made while it moves is stored once it stands
-still. In the viewer: **Settings → Safety limits**. The sliders in **Live** stop at the limits.
+still. In the viewer: **Settings → Safety limits**. The sliders in **Live** stop at
+the limits. Pushing one further says why, and the second time asks to keep the limit or to raise it by
+10 percentage points. Raising it does not change the speed, depth or stroke that is set.
+
+### Motor tuning
+
+From version 2.5.0 the controlling client can tune how smoothly the motor runs. A change applies
+until the machine restarts, unless it is saved. Without saved settings it runs with the defaults, a
+baseline found on an OSSM with a 57AIM; 100% gains and rate 100 are the drive as it came. Any of:
+
+| Field | Range (default) | Meaning |
+|---|---|---|
+| `rate` | 100, 200 (200) | Positions sent to the motor per second. A motor that is off or paused and manual control stay at 100, and so does Torque: it takes too long per position for more. When updates keep taking too long, the machine returns to 100 (`tooFast`) until another rate is chosen |
+| `soft` | 0-100 (0) | Softer turns: lowers the jerk of pattern strokes to a tenth at 100. Short fast strokes then stay below their set speed. Never slows STOP |
+| `accel` | 15000-50000 (50000) | The drive's own acceleration curve (rpm/s). Below 45000 the planner keeps to it too, also for STOP |
+| `ff` | -1, 0-98 (-1) | Position feedforward (%) instead of the drive's curve, -1 is off. Homing always uses the curve |
+| `speedP`, `positionP` | 25-200 (60 and 25) | Gains of the speed and position loop, percent of the drive's own |
+| `speedI` | 50-400 (100) | Integration time of the speed loop, percent of the drive's own |
+
+With `"save":true` (alone or with any of these) the machine keeps the settings in force across
+restarts and firmware updates, and answers with `"saved":true`. It stores them once it stands still.
+
+The machine answers `{"type":"tuning","ok":true}` (or `false`: out of range, nothing changed; with
+`reason` `store_failed` they apply but could not be saved). It
+sends the settings with what it made of them on connect and when they change:
+
+```json
+{"type":"tuning","rate":200,"soft":0,"accel":50000,"ff":-1,"speedP":100,"speedI":100,"positionP":80,"rates":[100,200],"rateNow":200,"tooFast":false,"ramp":50000,"failed":false,"reply":"unknown","stored":"none","own":[3000,100,3000],"now":[3000,100,2400]}
+```
+
+Torque needs the measured position. `reply` tells whether the drive sends it along with its
+answers to position commands, which Torque finds out during the first strokes: `measured` (Torque
+uses the answers), `other` (it reads the position itself, every update) or `unknown` (not checked
+yet, read as with `other`).
+
+`stored` is `none` on a machine where tuning was never saved, `same` when the settings in force are
+the saved ones, and `other` when they are not saved.
+
+`own` and `now` are the gains in the drive (speed, integration time, position), `null` without
+any to tune. The drive's registers are only written while the rod stands still, so a change
+applies at the next turn, and are never stored in the drive. Its own gains return when the
+motor is switched off. In the viewer: **Settings → Motor tuning**.
+On a machine that was never tuned the viewer opens a guide there once the controls are unlocked: a
+step per setting, from the least effect on the movement to the most. It has its own test strokes
+(Simple Stroke, stroke 40%, speed 25%, within the safety limits), because these are 0 after a restart; what was set
+before comes back when the guide closes. It can be started again any time.
 
 ### Presets
 
@@ -643,26 +751,36 @@ homing never read the encoder. Manual control (dragging) never uses Torque.
 Switching Torque while a pattern plays starts the pattern over: a Torque move first brakes
 gently (with its own acceleration limit), then every move follows the new setting.
 
-With Force (output fraction) `q`, the controller limits
+Force runs from 1 to 100% over the useful part of the motor's output: 1% is an output
+of 12% (less does not move the rod reliably) and 100% is 50%. The steps between are
+even: output = 12% + (Force - 1) × 38% / 99.
+
+With output fraction `q`, the controller limits
 requested speed to `floor(100 × sqrt(q))` percent of machine speed. Normal
 acceleration is capped at `0.40 × q` of machine acceleration, with at least
 100 ms to ramp up to that cap. The default machine limits give the following
 values.
 
-| Effective output | Speed ceiling | Acceleration ceiling |
-| --- | --- | --- |
-| 25% | 50% | 3,000 mm/s² |
-| 40% | 63% | 4,800 mm/s² |
-| 50% | 70% | 6,000 mm/s² |
-| 75% | 86% | 9,000 mm/s² |
-| 100% | 100% | 12,000 mm/s² |
+| Force | Output | Speed ceiling | Acceleration ceiling |
+| --- | --- | --- | --- |
+| 1% | 12% | 34% | 1,440 mm/s² |
+| 25% | 21.2% | 46% | 2,544 mm/s² |
+| 50% | 30.8% | 55% | 3,696 mm/s² |
+| 75% | 40.4% | 63% | 4,848 mm/s² |
+| 100% | 50% | 70% | 6,000 mm/s² |
 
-The following error is measured against the last five commanded positions
-(50 ms), not only the newest: the drive reports its position a Modbus round
-trip late, so at speed the rod always trails the newest command. Resistance
-is detected 50 ms later than without this margin.
+A free rod always trails the newest command, further with more speed and with a
+lower position gain (8 mm at 155 mm/s with a gain of 1250). The controller
+predicts that from the gains in the drive, corrects the prediction a little
+during free strokes, and only counts what is left as the following error.
+`resistance` is that error in percent of `error`, from 0.5 mm on.
 
-These limits are estimates. Load and friction can still trigger recovery.
+A rod that moves freely while `resistance` rises has too little Force for the
+speed: lower the speed or raise `output`.
+
+Measured on a 57AIM with a free rod: at an output of 20 to 50% it follows every
+pattern up to these limits without resistance. At 10% friction alone holds it.
+Load can still trigger recovery.
 When output drops mid-stroke, braking can temporarily use the previous ramp
 to slow from the current velocity. Stop and fault handling remain independent.
 The state message reports the requested speed. The web slider and Preview
@@ -674,7 +792,13 @@ commands. Force at the rod is not measured: resistance is seen as a position err
 
 ### Resistance
 
-When the drive falls behind by `error` mm, the controller suspends the trajectory and follows
+A load can hold the rod back without stopping it: a heavy attachment, or friction at a low
+Force. The stroke then slows down to what the rod can follow, with the command about half of
+`error` further ahead than without load, and speeds up again (within about 0.2 s) when the load is
+gone. `resistance` shows about 40% meanwhile. A rod slower than 20 mm/s (or 30% of the planned
+speed, if that is less) counts as blocked:
+
+When the drive falls behind by `error` mm more than a free rod does and the rod is that slow, the controller suspends the trajectory and follows
 the measured position slowly (`rspeed`) with a command lead of at most 1 mm. Repeated
 displacement resets the command to the measured position without resetting the progress timer.
 If the rod catches up, the pattern continues. Without progress for `detect` ms, it counts as
@@ -694,13 +818,16 @@ resistance, and Torque:
 Resistance while retracting is handled the same way, mirrored. The drive's own speed and
 acceleration limits follow the phase (they are written when a phase starts, never during it), and
 so does the output: Force while giving way and holding, the retry force while retrying (with
-`build`, at most six writes per retry). Lowering Force applies at once in every phase; raising it
-waits for the next stroke.
+`build`, at most six writes per retry). Lowering Force applies at once in these phases; raising it
+waits for the next stroke. During a normal stroke a new Force comes in over about half a
+second (steps of at most a third down or a quarter up every 100 ms), so the movement does not jerk.
 
 After turning (`shorter` or `reverse`), the next half-stroke first checks up to 3 mm of travel
-under the recovery limits. If that is blocked too, or giving way is blocked, there is no free
-direction: the motor switches off without a fault, and Start works again without a reboot. The
-same happens when a catch-up, give-way or retry takes much longer than its distance needs. Pause
+under the recovery limits. If that is blocked too there is no free direction: the motor switches
+off without a fault, and Start works again without a reboot. Held while giving way, it holds there
+and retries; the third time in a row it switches off as well. A retry that takes much longer than
+its distance needs counts as blocked. A rod pushed away while paused, or stopped just before a
+turn, goes on from where it is. Pause
 (also when the controlling app goes quiet) ends any phase at once and holds where the rod is;
 Resume continues the pattern. Stop, Home and switching Torque off during a phase end it.
 

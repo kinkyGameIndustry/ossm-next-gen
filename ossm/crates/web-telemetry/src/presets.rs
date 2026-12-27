@@ -12,7 +12,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
-use ossm::tracking::{After, RetryForce, Settings};
+use ossm::tracking::{After, FORCE_MAX_PERMILLE, FORCE_MIN_PERMILLE, RetryForce, Settings};
 use pattern_engine::PatternState;
 
 /// Number of preset slots.
@@ -39,8 +39,9 @@ pub struct Snapshot {
     pub tracking: Settings,
 }
 
-/// 2: Torque became a switch for every pattern (byte 31), instead of a pattern
-const VERSION: u8 = 2;
+/// 2: Torque became a switch for every pattern (byte 31), instead of a pattern.
+/// 3: the Torque output in ‰ instead of %
+const VERSION: u8 = 3;
 /// Version 1 had Torque and None as patterns 14 and 15
 const V1_TORQUE: u8 = 14;
 const V1_NONE: u8 = 15;
@@ -73,7 +74,7 @@ impl Snapshot {
         out[4..6].copy_from_slice(&fraction(self.stroke));
         out[6..8].copy_from_slice(&fraction(self.speed));
         out[8..10].copy_from_slice(&signed(self.sensation));
-        out[10..12].copy_from_slice(&t.output_pct.to_le_bytes());
+        out[10..12].copy_from_slice(&t.output_permille.to_le_bytes());
         out[12..14].copy_from_slice(&t.acceleration_mm_s2.to_le_bytes());
         out[14..16].copy_from_slice(&t.error_mm.to_le_bytes());
         out[16..18].copy_from_slice(&t.give_mm.to_le_bytes());
@@ -101,7 +102,7 @@ impl Snapshot {
     /// record with the Torque pattern becomes Simple Stroke with Torque on.
     pub fn from_bytes(bytes: &[u8; RECORD_BYTES]) -> Option<Self> {
         let (pattern, torque) = match bytes[0] {
-            VERSION if bytes[31] <= 1 => (bytes[1], bytes[31] == 1),
+            VERSION | 2 if bytes[31] <= 1 => (bytes[1], bytes[31] == 1),
             1 => match bytes[1] {
                 V1_TORQUE => (0, true),
                 V1_NONE => (V1_TORQUE, false),
@@ -118,8 +119,14 @@ impl Snapshot {
         if !(-10_000..=10_000).contains(&sensation) {
             return None;
         }
+        // Older outputs outside what Force covers now move to its ends
+        let output = match bytes[0] {
+            VERSION => u16_at(10),
+            _ if (5..=100).contains(&u16_at(10)) => (u16_at(10) * 10).clamp(FORCE_MIN_PERMILLE, FORCE_MAX_PERMILLE),
+            _ => return None,
+        };
         let tracking = Settings {
-            output_pct: u16_at(10),
+            output_permille: output,
             acceleration_mm_s2: u16_at(12),
             error_mm: u16_at(14),
             give_mm: u16_at(16),
@@ -183,7 +190,7 @@ mod tests {
     #[test]
     fn a_snapshot_survives_storage() {
         let tracking = Settings {
-            output_pct: 40,
+            output_permille: 238,
             acceleration_mm_s2: 150,
             error_mm: 4,
             give_mm: 25,
@@ -213,7 +220,7 @@ mod tests {
         // Erased flash
         assert_eq!(Snapshot::from_bytes(&[0xFF; RECORD_BYTES]), None);
         assert_eq!(Snapshot::from_bytes(&[0; RECORD_BYTES]), None);
-        for (index, value) in [(0, 3), (1, 200), (3, 0xFF), (9, 0x7F), (10, 0), (20, 0), (25, 3), (26, 9), (31, 2)] {
+        for (index, value) in [(0, 4), (1, 200), (3, 0xFF), (9, 0x7F), (11, 0xFF), (20, 0), (25, 3), (26, 9), (31, 2)] {
             let mut bad = good;
             bad[index] = value;
             assert_eq!(Snapshot::from_bytes(&bad), None, "byte {index} = {value}");
@@ -221,10 +228,23 @@ mod tests {
     }
 
     #[test]
+    fn older_records_keep_their_output() {
+        let v2 = |pct: u16| {
+            let mut bytes = Snapshot::new(2, &PatternState::DEFAULT, true, Settings::DEFAULT).to_bytes();
+            bytes[0] = 2;
+            bytes[10..12].copy_from_slice(&pct.to_le_bytes());
+            Snapshot::from_bytes(&bytes).map(|s| s.tracking.output_permille)
+        };
+        assert_eq!([v2(5), v2(18), v2(31), v2(100)], [Some(120), Some(180), Some(310), Some(500)]);
+        assert_eq!(v2(4), None);
+    }
+
+    #[test]
     fn version_1_records_get_torque_as_a_switch() {
         let v1 = |pattern: u8| {
             let mut bytes = Snapshot::new(pattern, &PatternState::DEFAULT, false, Settings::DEFAULT).to_bytes();
             bytes[0] = 1;
+            bytes[10..12].copy_from_slice(&100u16.to_le_bytes());
             bytes[1] = pattern;
             bytes[31] = 0;
             Snapshot::from_bytes(&bytes).map(|s| (s.pattern, s.torque))

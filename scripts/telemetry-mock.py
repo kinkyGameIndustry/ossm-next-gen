@@ -7,6 +7,17 @@ with an access key (`--key`, random by default) and control needs the code (`--c
 Only uses the Python standard library.
 
     python3 scripts/telemetry-mock.py [--port 8080] [--host 127.0.0.1] [--key KEY] [--code 123456]
+
+`--old-firmware` leaves out the device link (docs/device-link.md). While it runs, these URLs
+cause what is hard to cause by hand (options can be combined, see `mock_control`):
+
+    /mock?stale=4          no machine, status and state messages for 4 s; motion goes on
+    /mock?silent=4         send nothing at all for 4 s
+    /mock?drop=1           close every connection
+    /mock?remote=play      an M5 remote plays (as=ost: another operator), or: pause, stop, gone
+    /mock?fault=tracking   raise a fault, or: homing_failed, none
+    /mock?old=1            older firmware for new connections, 0 for this one
+    /mock                  answers with the received messages, without pings and codes
 """
 
 import argparse
@@ -20,6 +31,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ossm_secure  # noqa: E402
@@ -44,7 +56,7 @@ MIN_POS, MAX_POS, MAX_VEL, MAX_ACC, RATE_HZ = 10.0, 190.0, 600.0, 30000.0, 100
 # Torque settings (ossm::tracking::Settings), the "Balanced" profile by default
 TRACKING = {"output": 100, "accel": 100, "error": 6, "give": 12, "hold": 1000, "attempts": 3,
             "gspeed": 60, "rspeed": 25, "rforce": "same", "after": "shorter", "creep": 0, "detect": 300}
-TRACKING_BOUNDS = {"output": (5, 100), "accel": (50, 300), "error": (2, 10), "give": (0, 40),
+TRACKING_BOUNDS = {"output": (1, 100), "accel": (50, 300), "error": (2, 10), "give": (0, 40),
                    "hold": (0, 5000), "attempts": (1, 6), "gspeed": (10, 120), "rspeed": (5, 60),
                    "creep": (0, 10), "detect": (100, 1000)}
 TRACKING_CHOICES = {"rforce": ("softer", "same", "build"), "after": ("shorter", "reverse", "pause")}
@@ -53,6 +65,25 @@ TRACKING_ALIASES = {"speed": "rspeed", "stall": "detect"}
 # Torque on or off for every pattern (ossm::tracking::enabled), and when a
 # pattern started playing with it, for the simulated resistance (see `resistance`)
 TORQUE = {"on": False, "since": None}
+# Motor tuning (ossm::tuning) and the drive's own gains
+TUNING = {"rate": 200, "soft": 0, "accel": 50000, "ff": -1, "speedP": 60, "speedI": 100, "positionP": 25}
+TUNING_RANGES = {"soft": (0, 100), "accel": (15000, 50000), "ff": (-1, 98), "speedP": (25, 200),
+                 "speedI": (50, 400), "positionP": (25, 200)}
+TUNING_RATES = [100, 200]
+OWN_GAINS = [3000, 100, 3000]
+# The saved tuning, None on a machine that was never tuned (--first-boot)
+TUNING_SAVED = [dict(TUNING)]
+
+
+def tuning_message() -> dict:
+    now = [own * TUNING[k] // 100 for own, k in zip(OWN_GAINS, ("speedP", "speedI", "positionP"))]
+    moving = STATE["engine"] in ("playing", "homing", "manual")
+    return {"type": "tuning", **TUNING, "rates": TUNING_RATES, "rateNow": TUNING["rate"] if moving else 100,
+            "tooFast": False, "reply": "unknown",
+            "stored": "none" if TUNING_SAVED[0] is None else "same" if TUNING_SAVED[0] == TUNING else "other", "ramp": 60000 + TUNING["ff"] if TUNING["ff"] >= 0 else TUNING["accel"],
+            "failed": False, "own": OWN_GAINS, "now": now}
+
+
 # Safety limits (ossm::safety), fractions of the machine's maxima
 LIMITS = {"speed": 1.0, "depth": 1.0, "stroke": 1.0, "acceleration": 1.0}
 LIMITS_MIN = {"speed": 0.05, "depth": 0.1, "stroke": 0.05, "acceleration": 0.05}
@@ -72,6 +103,21 @@ HOMING_SECONDS = 2.0
 HOMING = {"status": "not_homed", "count": 0, "ms": 0, "until": 0.0}
 HEARTBEAT_TIMEOUT = 2.0
 CONTROLLER = None  # the connection in control
+CONTROLLER_NAME = ["app"]  # what it called itself
+BRAKE_SECONDS = 0.8
+# Device link (docs/device-link.md)
+DEVICE = {"id": "24587c7c42ab", "name": "OSSM 42AB"}
+BOOT = os.urandom(4).hex()  # another one after every start
+FEATURES = ["machine", "operator", "torque", "take_over", "name"]  # no manual control here
+# Who last started or changed the machine: (name, connection), None for nobody
+OPERATOR = [None]
+FAULT = [None]
+BRAKE_UNTIL = [0.0]
+OLD_FIRMWARE = [False]
+STALE_UNTIL = [0.0]
+WRITERS = set()  # open streams
+SILENT_UNTIL = [0.0]
+RECEIVED = []  # messages, for tests
 PHASE = 0.0  # stroke progress, advances while playing
 CLIENTS = 0  # open streams, which share advancing PHASE
 START = time.monotonic()
@@ -105,7 +151,11 @@ def motion(t: float) -> dict:
     position = lo + (hi - lo) * (1 - math.cos(PHASE)) / 2
     velocity = (hi - lo) / 2 * w * math.sin(PHASE)
     acceleration = (hi - lo) / 2 * w * w * math.cos(PHASE)
-    return {"type": "motion", "t": int(t * 1_000_000), "phase": "moving" if playing else "ready",
+    # 0% while the rod moves freely, 100% while the scripted resistance is handled
+    event = resistance()["phase"] if torque_playing() else None
+    held = {} if event is None else {"resistance": 0 if event == "push" else 100}
+    return {**held, "type": "motion", "t": int(t * 1_000_000),
+            "phase": "moving" if playing else "stopping" if braking() else "ready",
             "position": round(position, 2), "velocity": round(velocity, 1),
             "acceleration": round(acceleration), "target": round(hi if velocity >= 0 else lo, 2)}
 
@@ -121,6 +171,15 @@ def frame(payload: bytes, opcode: int = 0x1) -> bytes:
     return header + payload
 
 
+def error(message: str, code: str) -> list:
+    return [{"type": "error", "message": message, **({} if OLD_FIRMWARE[0] else {"code": code})}]
+
+
+def operate(session: dict) -> None:
+    """An accepted command that starts the machine or changes how it moves (never stop or pause)"""
+    OPERATOR[0] = (session["client"], session["id"])
+
+
 def handle_message(text: str, session: dict) -> list:
     """Same rules as ossm/crates/web-telemetry/src/control.rs. Returns replies."""
     global CONTROLLER, CONTROL_CODE
@@ -128,16 +187,27 @@ def handle_message(text: str, session: dict) -> list:
     try:
         m = json.loads(text)
     except ValueError:
-        return [{"type": "error", "message": "unknown message"}]
+        return error("unknown message", "unsupported")
     kind = m.get("type")
+    if kind != "ping":
+        RECEIVED.append({k: v for k, v in m.items() if k != "code"})
+        del RECEIVED[:-1000]
     if kind == "ping":
         return []
     if kind == "auth":
         if str(m.get("code")) != CONTROL_CODE:
             return [{"type": "auth", "ok": False, "reason": "code"}]
-        if CONTROLLER not in (None, session["id"]):
+        others = CONTROLLER not in (None, session["id"]) or (
+            "take" in m and OPERATOR[0] is not None and OPERATOR[0][1] != session["id"])
+        if others and (OLD_FIRMWARE[0] or m.get("take") is not True):
             return [{"type": "auth", "ok": False, "reason": "busy"}]
+        if others:  # Takes over: paused first
+            pause_machine()
+            OPERATOR[0] = None
         CONTROLLER = session["id"]
+        session["controlling"] = True
+        session["client"] = m["client"] if m.get("client") in ("viewer", "ost") else "app"
+        CONTROLLER_NAME[0] = session["client"]
         print("client in control")
         return [{"type": "auth", "ok": True}]
     # Anyone with the access key can stop the machine
@@ -145,15 +215,19 @@ def handle_message(text: str, session: dict) -> list:
         stop_machine()
         return []
     if CONTROLLER != session["id"]:
-        return [{"type": "error", "message": "not in control"}]
+        return [] if kind == "move" else error("not in control", "not_in_control")
     if kind == "release":
         CONTROLLER = None
+        session["controlling"] = False
+        if OPERATOR[0] is None or OPERATOR[0][1] == session["id"]:
+            pause_machine()  # Nobody would be there to stop it
+        leave(session)
         print("client released control")
         return [{"type": "control", "state": "released"}]
     if kind == "preset":
         slot = m.get("slot")
         if not isinstance(slot, int) or not 0 <= slot < len(PRESETS):
-            return [{"type": "error", "message": "unknown message"}]
+            return error("unknown message", "unsupported")
         if m.get("clear") is True:
             PRESETS[slot] = None
         elif isinstance(m.get("pattern"), int):
@@ -162,19 +236,28 @@ def handle_message(text: str, session: dict) -> list:
             PRESETS[slot] = {"pattern": m["pattern"], **{k: STATE[k] for k in ("depth", "stroke", "speed", "sensation")},
                              "torque": TORQUE["on"], "tracking": dict(TRACKING)}
         else:
-            return [{"type": "error", "message": "unknown message"}]
+            return error("unknown message", "unsupported")
         PRESETS_VERSION[0] += 1
         return [{"type": "preset", "ok": True}]
+    if kind == "name":
+        name = m.get("name").strip() if isinstance(m.get("name"), str) else None
+        if name is None:
+            return error("unknown message", "unsupported")
+        if len(name) > 20 or not all(" " <= c <= "~" and c not in '"\\' for c in name):
+            return [{"type": "name", "ok": False, "reason": "invalid"}]
+        DEVICE["name"] = name or "OSSM " + DEVICE["id"][-4:].upper()
+        return [{"type": "name", "ok": True}]
     if kind == "limits":
         keys = [k for k in LIMITS if k in m]
         if not keys or not all(isinstance(m[k], (int, float)) and 0 <= m[k] <= 1 for k in keys):
-            return [{"type": "error", "message": "unknown message"}]
+            return error("unknown message", "unsupported")
         new = {**LIMITS, **{k: float(m[k]) for k in keys}}
         if any(new[k] < LIMITS_MIN[k] for k in new):
             return [{"type": "limits", "ok": False, "reason": "invalid"}]
         if any(new[k] > LIMITS[k] for k in new) and STATE["engine"] in ("playing", "homing", "manual"):
             return [{"type": "limits", "ok": False, "reason": "moving"}]
         LIMITS.update(new)
+        operate(session)
         for key in ("speed", "depth", "stroke"):
             STATE[key] = min(STATE[key], LIMITS[key])
         return [{"type": "limits", "ok": True}]
@@ -183,12 +266,25 @@ def handle_message(text: str, session: dict) -> list:
             return []
         if TORQUE["on"] != m["on"]:
             TORQUE["on"], TORQUE["since"] = m["on"], None
+        operate(session)
         return [{"type": "torque", "ok": True}]
     if kind == "tracking":
         update = tracking_update(m)
         if update:
             TRACKING.update(update)
+            operate(session)
         return [{"type": "tracking", "ok": bool(update)}]
+    if kind == "tuning":
+        new = {k: m[k] for k in TUNING if k in m}
+        ok = (bool(new) or m.get("save") is True) and all(isinstance(v, int) for v in new.values()) and new.get("rate", 100) in TUNING_RATES \
+            and all(low <= new.get(k, low) <= high for k, (low, high) in TUNING_RANGES.items())
+        if ok:
+            TUNING.update(new)
+            operate(session)
+            if m.get("save") is True:
+                TUNING_SAVED[0] = dict(TUNING)
+                return [{"type": "tuning", "ok": True, "saved": True}]
+        return [{"type": "tuning", "ok": ok}]
     if kind == "code":
         if FIXED_CODE:
             return [{"type": "code", "ok": False, "reason": "fixed"}]
@@ -199,22 +295,32 @@ def handle_message(text: str, session: dict) -> list:
             return [{"type": "code", "ok": False, "reason": "invalid"}]
         CONTROL_CODE = pin
         return [{"type": "code", "ok": True}]
-    if kind == "play" and isinstance(m.get("pattern"), int) and 0 <= m["pattern"] < len(patterns()):
+    if kind == "play" and isinstance(m.get("pattern"), int):
+        if not 0 <= m["pattern"] < len(patterns()):
+            return error("unknown pattern", "invalid")
+        if FAULT[0]:
+            return error("command rejected", "fault")
+        operate(session)
         if HOMING["status"] != "homed":
             HOMING.update(status="homing", until=time.monotonic() + HOMING_SECONDS)
             STATE.update(engine="homing", pattern=m["pattern"])
         else:
             STATE.update(engine="playing", pattern=m["pattern"])
     elif kind == "pause":
-        STATE["engine"] = "paused"
+        pause_machine()
     elif kind == "resume":
-        STATE["engine"] = "playing"
+        if FAULT[0]:
+            return error("command rejected", "fault")
+        if STATE["engine"] == "paused":
+            STATE["engine"] = "playing"
+        operate(session)
     elif kind == "set":
+        operate(session)
         for key, low in (("speed", 0), ("depth", 0), ("stroke", 0), ("sensation", -1)):
             if isinstance(m.get(key), (int, float)):
                 STATE[key] = min(LIMITS.get(key, 1.0), max(low, float(m[key])))
     else:
-        return [{"type": "error", "message": "unknown message"}]
+        return error("unknown message", "unsupported")
     return []
 
 
@@ -269,9 +375,28 @@ def resistance() -> dict:
 
 def stop_machine() -> None:
     """Like the firmware: stopping disables the motor, which loses the calibration."""
+    if STATE["engine"] == "playing":
+        BRAKE_UNTIL[0] = time.monotonic() + BRAKE_SECONDS
     STATE["engine"] = "idle"
     if HOMING["status"] in ("homed", "homing"):
         HOMING["status"] = "not_homed"
+
+
+def pause_machine() -> None:
+    if STATE["engine"] == "playing":
+        BRAKE_UNTIL[0] = time.monotonic() + BRAKE_SECONDS
+    if STATE["engine"] in ("playing", "homing", "manual"):
+        STATE["engine"] = "paused"
+
+
+def braking() -> bool:
+    return time.monotonic() < BRAKE_UNTIL[0]
+
+
+def leave(session: dict) -> None:
+    """The client is gone or gave up control: it no longer operates the machine"""
+    if OPERATOR[0] and OPERATOR[0][1] == session["id"]:
+        OPERATOR[0] = None
 
 
 def update_homing() -> None:
@@ -286,18 +411,85 @@ def status(session: dict) -> dict:
     motor = {"playing": "moving", "paused": "paused", "homing": "enabled"}.get(engine, "disabled")
     if engine == "idle" and HOMING["status"] == "homed":
         motor = "ready"
+    if braking():
+        motor = "stopping"
     return {"type": "status", "motor": motor, "homing": HOMING["status"],
-            "homingCount": HOMING["count"], "homingMs": HOMING["ms"], "homingKept": 0, "fault": None,
+            "homingCount": HOMING["count"], "homingMs": HOMING["ms"], "homingKept": 0, "fault": FAULT[0],
             "torque": 1.0, "uptime": int(time.monotonic() - START), "clients": CLIENTS,
             "control": "free" if CONTROLLER is None else "you" if CONTROLLER == session["id"] else "other"}
 
 
+def machine(session: dict) -> dict:
+    """The `machine` message without its `seq`, by the table in docs/device-link.md"""
+    engine, homing = STATE["engine"], HOMING["status"]
+    moving = engine in ("playing", "homing", "manual") or braking()
+    if FAULT[0] or homing == "failed":
+        state = "fault"
+    elif "homing" in (engine, homing):
+        state = "homing"
+    elif moving:
+        state = "active"
+    else:
+        state = "paused" if engine == "paused" else "ready"
+    # Without a last command the client in control operates
+    name, connection = OPERATOR[0] or (("free", None) if CONTROLLER is None else (CONTROLLER_NAME[0], CONTROLLER))
+    return {"type": "machine", "session": BOOT, "state": state, "moving": moving, "homed": homing == "homed",
+            "fault": FAULT[0] or ("homing_failed" if homing == "failed" else None),
+            "operator": name, "you": connection == session["id"], "pattern": STATE["pattern"]}
+
+
+def state_message() -> dict:
+    # Like the firmware: no pattern while the engine is idle
+    active = STATE["engine"] in ("playing", "paused", "homing")
+    if active:
+        LAST_PATTERN[0] = STATE["pattern"]
+    state = {**STATE, "pattern": STATE["pattern"] if active else None, "last": LAST_PATTERN[0]}
+    tracking = {"on": TORQUE["on"], **TRACKING, "speed": TRACKING["rspeed"], "stall": TRACKING["detect"], **resistance()}
+    return {"type": "state", "tracking": tracking, **state}
+
+
 def stop_control(session: dict, reason: str) -> None:
+    """Like the firmware: the machine pauses and stays homed"""
     global CONTROLLER
+    leave(session)
     if CONTROLLER == session["id"]:
         CONTROLLER = None
+        pause_machine()
+        print(f"controlling client {reason}, pausing")
+
+
+def mock_control(query: str) -> bytes:
+    """`/mock`, see the top of this file"""
+    global CONTROLLER
+    options = {k: v[-1] for k, v in parse_qs(query).items()}
+    if "old" in options:
+        OLD_FIRMWARE[0] = options["old"] == "1"
+    if "stale" in options:
+        STALE_UNTIL[0] = time.monotonic() + float(options["stale"])
+    if "silent" in options:
+        SILENT_UNTIL[0] = time.monotonic() + float(options["silent"])
+    if "fault" in options:
+        fault = options["fault"]
+        FAULT[0] = None if fault in ("none", "homing_failed") else fault
         stop_machine()
-        print(f"controlling client {reason}, stopping")
+        HOMING["status"] = "failed" if fault == "homing_failed" else "not_homed"
+    remote = options.get("remote")
+    if remote == "play":
+        OPERATOR[0] = (options.get("as", "m5"), None)
+        if not OLD_FIRMWARE[0]:
+            CONTROLLER = None
+        STATE["engine"] = "playing"
+        HOMING["status"] = "homed"
+    elif remote == "pause":
+        pause_machine()
+    elif remote == "stop":
+        stop_machine()
+    elif remote == "gone":
+        OPERATOR[0] = None
+    if "drop" in options:
+        for writer in list(WRITERS):
+            writer.close()
+    return json.dumps(RECEIVED).encode()
 
 
 async def read_frame(reader: asyncio.StreamReader):
@@ -334,7 +526,7 @@ async def handshake(reader, writer):
 
 async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     global PHASE, CLIENTS
-    session = {"id": id(writer), "last": time.monotonic()}
+    session = {"id": id(writer), "last": time.monotonic(), "client": "app"}
     directions = await handshake(reader, writer)
     if directions is None:
         print("client without the access key, closing")
@@ -354,8 +546,24 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
              "control": True, "patterns": patterns()}
     if not FIXED_CODE:
         hello["codeChange"] = True
+    old = OLD_FIRMWARE[0]
+    seq = 0
+    last_machine = None
+    machine_at = 0.0
+
+    def send_machine(message: dict) -> None:
+        nonlocal seq, last_machine, machine_at
+        seq, last_machine, machine_at = seq + 1, message, time.monotonic()
+        send({**message, "seq": seq})
+
+    if not old:
+        hello.update(device=DEVICE, session=BOOT, features=FEATURES)
     send(hello)
+    if not old:
+        send_machine(machine(session))
+        send(state_message())
     CLIENTS += 1
+    WRITERS.add(writer)
 
     async def read_messages():
         while True:
@@ -374,15 +582,27 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
     closer = asyncio.ensure_future(read_messages())
     tick = 0
     last_status = None
+    last_name = DEVICE["name"]
     last_limits = None
+    last_tuning = None
     last_presets = None
     try:
         while not closer.done():
             update_homing()
+            if time.monotonic() < SILENT_UNTIL[0]:
+                await asyncio.sleep(1 / RATE_HZ)
+                continue
             if CONTROLLER == session["id"] and time.monotonic() - session["last"] > HEARTBEAT_TIMEOUT:
                 stop_control(session, "went quiet")
                 send({"type": "control", "state": "lost"})
-            if tick % (RATE_HZ // 10) == 0:
+                session["controlling"] = False
+            if session.get("controlling") and CONTROLLER != session["id"]:
+                session["controlling"] = False
+                send({"type": "control", "state": "taken", "by": machine(session)["operator"]})
+            stale = time.monotonic() < STALE_UNTIL[0]
+            if not old and not stale and (time.monotonic() - machine_at > 0.9 or machine(session) != last_machine):
+                send_machine(machine(session))
+            if tick % (RATE_HZ // 10) == 0 and not stale:
                 current = status(session)
                 key = {k: v for k, v in current.items() if k != "uptime"}
                 if key != last_status or tick % RATE_HZ == 0:
@@ -392,17 +612,17 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
                 last_presets = PRESETS_VERSION[0]
                 for slot, preset in enumerate(PRESETS):
                     send({"type": "preset", "slot": slot, **(preset or {"empty": True})})
+            if tuning_message() != last_tuning:
+                last_tuning = tuning_message()
+                send(last_tuning)
+            if DEVICE["name"] != last_name:
+                last_name = DEVICE["name"]
+                send({"type": "name", "name": last_name, "own": last_name != "OSSM " + DEVICE["id"][-4:].upper()})
             if LIMITS != last_limits:
                 send({"type": "limits", **LIMITS})
                 last_limits = dict(LIMITS)
-            if tick % (RATE_HZ // 4) == 0:
-                # Like the firmware: no pattern while the engine is idle
-                active = STATE["engine"] in ("playing", "paused", "homing")
-                if active:
-                    LAST_PATTERN[0] = STATE["pattern"]
-                state = {**STATE, "pattern": STATE["pattern"] if active else None, "last": LAST_PATTERN[0]}
-                tracking = {"on": TORQUE["on"], **TRACKING, "speed": TRACKING["rspeed"], "stall": TRACKING["detect"], **resistance()}
-                send({"type": "state", "tracking": tracking, **state})
+            if tick % (RATE_HZ // 4) == 0 and not stale:
+                send(state_message())
             if STATE["engine"] == "playing":
                 PHASE += 2 * math.pi * (0.2 + 1.2 * STATE["speed"]) / RATE_HZ / max(1, CLIENTS)
             send({**motion(time.monotonic() - START), "torque": 1.0})
@@ -417,6 +637,7 @@ async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
         await writer.drain()
     finally:
         CLIENTS -= 1
+        WRITERS.discard(writer)
         closer.cancel()
         stop_control(session, "disconnected")
 
@@ -426,7 +647,8 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
         request = (await reader.readuntil(b"\r\n\r\n")).decode()
         lines = request.split("\r\n")
         parts = lines[0].split(" ")
-        path = (parts[1] if len(parts) > 1 else "/").split("?")[0]
+        url = urlsplit(parts[1] if len(parts) > 1 else "/")
+        path = url.path
         headers = {k.strip().lower(): v.strip() for k, _, v in
                    (line.partition(":") for line in lines[1:] if ":" in line)}
 
@@ -436,6 +658,10 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
             writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                           f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode())
             await stream(reader, writer)
+        elif path == "/mock":
+            body = mock_control(url.query)
+            writer.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
         elif path in FILES:
             name, content_type = FILES[path]
             body = (ASSETS / name).read_bytes()
@@ -457,9 +683,15 @@ async def main() -> None:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--code", default="123456", help="control code (default %(default)s)")
     parser.add_argument("--key", help="access key, 43 characters base64url (default: a random one)")
+    parser.add_argument("--first-boot", action="store_true", help="emulate a machine that was never tuned")
     parser.add_argument("--fixed-code", action="store_true", help="emulate a build with a fixed PIN")
+    parser.add_argument("--old-firmware", action="store_true", help="emulate firmware without the device link")
     args = parser.parse_args()
+    OLD_FIRMWARE[0] = args.old_firmware
     FIXED_CODE = args.fixed_code
+    if args.first_boot:
+        TUNING_SAVED[0] = None
+        STATE.update(engine="idle", depth=0.0, stroke=0.0, speed=0.0)
     CONTROL_CODE = args.code
     if args.key:
         ACCESS_KEY = ossm_secure.decode_key(args.key)

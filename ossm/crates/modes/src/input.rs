@@ -1,11 +1,13 @@
 use core::cell::Cell;
 use core::fmt::Debug;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Timer};
 use pattern_engine::{InvalidUpdate, PatternEvent, PatternState, PatternUpdate};
 
 use crate::remote::{Inputs, RemoteId};
@@ -13,6 +15,8 @@ use crate::sealed;
 
 /// Events of each kind `Inputs` holds before senders wait.
 const EVENT_QUEUE_DEPTH: usize = 8;
+/// How often a waiting event looks for room
+const ROOM_POLL: Duration = Duration::from_millis(5);
 
 /// Set of input kinds a mode accepts, derived from its
 /// [`Input`](crate::Input) extractors.
@@ -59,6 +63,17 @@ pub trait InputKind: sealed::Sealed + Copy + Debug + 'static {
     /// Merge `update` into `state`. On error `state` must be left unchanged
     fn apply(state: &mut Self::State, update: Self::Update) -> Result<(), InvalidUpdate>;
 
+    /// How strongly `event` stops the machine, 0 for not at all. Such an event
+    /// never waits for room, see `InputSlot::push`.
+    fn stops(_event: &Self::Event) -> u8 {
+        0
+    }
+
+    /// Whether a stop that comes after `event` leaves nothing of it.
+    fn ended_by_stop(_event: &Self::Event) -> bool {
+        false
+    }
+
     /// Adjust the state as a mode starts. Does nothing by default.
     fn on_open(_state: &mut Self::State) {}
 
@@ -92,6 +107,19 @@ impl InputKind for PatternInput {
 
     fn apply(state: &mut PatternState, update: PatternUpdate) -> Result<(), InvalidUpdate> {
         state.apply(update)
+    }
+
+    fn stops(event: &PatternAction) -> u8 {
+        match event {
+            PatternAction::Playback(PatternEvent::Pause) => 1,
+            // Also switches the motor off
+            PatternAction::Playback(PatternEvent::Stop) => 2,
+            _ => 0,
+        }
+    }
+
+    fn ended_by_stop(event: &PatternAction) -> bool {
+        matches!(event, PatternAction::Playback(_) | PatternAction::Move(_))
     }
 
     /// Every mode starts still, so the next pattern starts at speed 0.
@@ -132,6 +160,8 @@ pub struct InputSlot<K: InputKind> {
     state: Mutex<CriticalSectionRawMutex, Cell<K::State>>,
     changed: Signal<CriticalSectionRawMutex, ()>,
     events: Channel<CriticalSectionRawMutex, Envelope<K::Event>, EVENT_QUEUE_DEPTH>,
+    /// Counts the events that stop
+    stops: AtomicU32,
 }
 
 impl<K: InputKind> InputSlot<K> {
@@ -140,6 +170,7 @@ impl<K: InputKind> InputSlot<K> {
             state: Mutex::new(Cell::new(K::INITIAL)),
             changed: Signal::new(),
             events: Channel::new(),
+            stops: AtomicU32::new(0),
         }
     }
 
@@ -163,8 +194,40 @@ impl<K: InputKind> InputSlot<K> {
         result
     }
 
-    pub(crate) async fn push(&self, source: RemoteId, event: K::Event) {
-        self.events.send(Envelope { source, event }).await;
+    /// Queues `event`, waiting while there is no room (the mode is busy, e.g.
+    /// homing). A stop never waits: it replaces what is queued from before it.
+    /// False when a stop came while waiting: the event is from before it.
+    pub(crate) async fn push(&self, source: RemoteId, event: K::Event) -> bool {
+        let envelope = Envelope { source, event };
+        if K::stops(&event) > 0 {
+            self.stops.fetch_add(1, Ordering::Relaxed);
+            self.push_stop(envelope);
+            return true;
+        }
+        let stops = self.stops.load(Ordering::Relaxed);
+        while self.events.try_send(envelope).is_err() {
+            Timer::after(ROOM_POLL).await;
+            if self.stops.load(Ordering::Relaxed) != stops {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The strongest stop goes last. What it ends is dropped, so a busy mode
+    /// does not start something first only to stop it again.
+    fn push_stop(&self, mut stop: Envelope<K::Event>) {
+        for _ in 0..EVENT_QUEUE_DEPTH {
+            let Ok(queued) = self.events.try_receive() else { break };
+            if K::stops(&queued.event) > K::stops(&stop.event) {
+                stop = queued;
+            } else if K::stops(&queued.event) == 0 && !K::ended_by_stop(&queued.event) {
+                let _ = self.events.try_send(queued);
+            }
+        }
+        while self.events.try_send(stop).is_err() {
+            let _ = self.events.try_receive();
+        }
     }
 
     /// State changes come first, so an event is never acted on with a

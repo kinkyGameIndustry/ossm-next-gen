@@ -56,11 +56,14 @@ impl MotionSender {
         self.send_state(StateCommand::Enable).await
     }
 
+    /// Also ends a homing that runs.
     pub async fn disable(&self) -> StateResponse {
+        crate::homing::request_stop(true);
         self.send_state(StateCommand::Disable).await
     }
 
     pub async fn home(&self) -> StateResponse {
+        crate::homing::request_stop(false);
         self.send_state(StateCommand::Home).await
     }
 

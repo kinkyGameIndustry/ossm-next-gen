@@ -4,6 +4,7 @@
 const {chromium} = require("playwright");
 const {spawn} = require("node:child_process");
 const assert = require("node:assert/strict");
+const {readFileSync} = require("node:fs");
 const {resolve} = require("node:path");
 const {pathToFileURL} = require("node:url");
 const {once} = require("node:events");
@@ -76,7 +77,7 @@ async function live(browser, fixed) {
   await page.locator("#torqueSeg [data-v=on]").tap();
   await visible("resHead");
   // Collapsed on a small phone, so Start and Stop stay in view
-  assert.equal(await page.getAttribute("#resHead","aria-expanded"),"false");
+  await page.waitForSelector("#resHead[aria-expanded=false]");
   assert(await page.isHidden("#profiles"));
   assert(await page.locator("#stop").isVisible());
   await click("resHead");
@@ -142,7 +143,7 @@ async function live(browser, fixed) {
   await page.locator("#profiles [data-v=Balanced]").tap();
   await page.waitForTimeout(400);
   await click("toggle");
-  await page.waitForSelector("#chip:text('Pushing')",{timeout:8000});
+  await page.waitForSelector("#chip:text('Resistance 0%')",{timeout:8000});
   await page.waitForSelector("#chip:text('Giving way 12 mm')",{timeout:5000});
   assert.equal(await page.getAttribute("#chip","class"),"chip give");
   await page.waitForSelector("#chip:text('Holding')");
@@ -156,12 +157,12 @@ async function live(browser, fixed) {
   assert(await page.isHidden("#chip"));
   // With Torque on, Force (40%) limits the speed of every pattern
   const maxSpeed = () => page.getAttribute("#speed","max");
-  assert.equal(await maxSpeed(),"63");
-  assert.match(await page.textContent("#speedVal"),/max. 63%/);
+  assert.equal(await maxSpeed(),"51");
+  assert.match(await page.textContent("#speedVal"),/max. 51%/);
   assert.equal(await text("r_outputVal"),"40%");
   await page.selectOption("#pattern",{label:"Stop'n'Go"});
   assert.equal(await page.textContent("#sensationName"),"Pause length");
-  assert.equal(await maxSpeed(),"63");
+  assert.equal(await maxSpeed(),"51");
   await page.selectOption("#pattern",{label:"Simple Stroke"});
   assert.equal(await page.textContent("#sensationName"),"Sensation (no effect)");
   assert(await page.locator(".fader:has(#sensation)").evaluate(el=>el.classList.contains("inert")));
@@ -297,6 +298,8 @@ async function safety(browser) {
   const owner = await open("#key="+key+"&code=234567");
   await owner.waitForSelector("#stop:visible");
   await owner.locator("#options").tap();
+  assert.equal(await owner.getAttribute('#unitSeg [data-v="abs"]', 'aria-pressed'), 'true');
+  await owner.locator('#unitSeg [data-v="rel"]').tap();
   await owner.locator("#safetyOption").tap();
   await owner.waitForSelector("#safetyPanel:visible");
   assert.equal(await owner.textContent("#heading"),"Safety limits");
@@ -323,6 +326,43 @@ async function safety(browser) {
   assert.equal(await owner.getAttribute("#speed","max"),"50");
   assert.match(await owner.textContent("#depthVal"),/max. 60%/);
   assert(Number(await owner.inputValue("#depth")) <= 60);
+  // Trying to go above a limit: the first time why not, then keep or raise it
+  await slide(owner,"depth",60);
+  await owner.focus("#depth");
+  await owner.keyboard.press("ArrowRight");
+  await owner.waitForSelector("#limitAsk:visible");
+  assert.equal(await owner.textContent("#limitTitle"),"Depth limit: 60%");
+  assert(await owner.isHidden("#limitKeys"));
+  await owner.keyboard.press("ArrowRight");
+  await owner.waitForSelector("#limitRaise:visible");
+  assert.equal(await owner.textContent("#limitRaise"),"Raise to 70%");
+  // Not while it moves, and STOP stays within reach
+  assert(await owner.isDisabled("#limitRaise"));
+  assert.match(await owner.textContent("#limitText"),/Stop the machine first/);
+  const boxes = await owner.evaluate(() => ["limitAsk","stop"].map(id => document.getElementById(id).getBoundingClientRect()).map(r => [r.top,r.bottom]));
+  assert(boxes[0][1] < boxes[1][0]);
+  if (process.env.SHOTS) await owner.screenshot({path: resolve(process.env.SHOTS, "limit-moving-360.png")});
+  await owner.locator("#limitKeep").tap();
+  assert(await owner.isHidden("#limitAsk"));
+  assert.equal(await owner.getAttribute("#depth","max"),"60");
+  // With a finger: dragged past the end of the slider, twice
+  const past = async id => {
+    const r = await owner.locator("#"+id).boundingBox(), y = r.y+r.height/2;
+    await owner.mouse.move(r.x+r.width*0.7,y); await owner.mouse.down();
+    await owner.mouse.move(r.x+r.width+6,y,{steps:4}); await owner.mouse.up();
+  };
+  await slide(owner,"speed",20);
+  await past("speed");
+  assert.equal(await owner.textContent("#limitTitle"),"Speed limit: 50%");
+  assert(await owner.isHidden("#limitKeys"));
+  await past("speed");
+  assert(await owner.isVisible("#limitRaise"));
+  // Only reaching it, or a slider without a limit: nothing
+  await owner.locator("#limitKeep").tap();
+  await owner.focus("#stroke");
+  await slide(owner,"stroke",100);
+  await owner.keyboard.press("ArrowRight");
+  assert(await owner.isHidden("#limitAsk"));
   // A second phone without the PIN can stop it
   const viewer = await open("#key="+key);
   await viewer.waitForSelector("#conn.on");
@@ -333,6 +373,42 @@ async function safety(browser) {
   await viewer.waitForSelector("#stop",{state:"hidden"});
   assert.deepEqual(viewer.errors,[]);
   await viewer.close();
+  // Stopped: it can be raised where it was in the way
+  await slide(owner,"depth",60);
+  await owner.focus("#depth");
+  await owner.keyboard.press("ArrowRight");
+  await owner.keyboard.press("ArrowRight");
+  await owner.waitForSelector("#limitRaise:not([disabled])");
+  if (process.env.SHOTS) await owner.screenshot({path: resolve(process.env.SHOTS, "limit-360.png")});
+  await owner.locator("#limitRaise").tap();
+  await owner.waitForSelector("#limitAsk",{state:"hidden"});
+  await owner.waitForSelector("#depth[max='70']");
+  assert.equal(await owner.inputValue("#depth"),"60");
+  // Its name: everyone sees it, and empty is the usual one
+  await owner.locator("#options").tap();
+  await owner.locator("#nameOption").tap();
+  assert.equal(await owner.inputValue("#ownName"),"");
+  assert(await owner.isDisabled("#nameSave"));
+  await owner.fill("#ownName","Café");
+  assert(await owner.isDisabled("#nameSave"));
+  assert.match(await owner.textContent("#nameHint"),/without accents/);
+  await owner.fill("#ownName","Bedroom upstairs 123");
+  await owner.locator("#nameSave").tap();
+  await owner.waitForSelector("#nameMessage:text('Saved')");
+  await owner.waitForSelector("#deviceName:text('Bedroom upstairs 123')",{state:"attached"});
+  if (process.env.SHOTS) await owner.screenshot({path: resolve(process.env.SHOTS, "name-360.png")});
+  await owner.locator("#close").tap();
+  // The longest name leaves the rest of the bar alone
+  const bar = await owner.evaluate(() => { const r = document.getElementById("options").getBoundingClientRect(); return [r.right, innerWidth]; });
+  assert(bar[0] <= bar[1], bar.join());
+  if (process.env.SHOTS) await owner.screenshot({path: resolve(process.env.SHOTS, "name-bar-360.png")});
+  await owner.locator("#options").tap();
+  await owner.locator("#nameOption").tap();
+  assert.equal(await owner.inputValue("#ownName"),"Bedroom upstairs 123");
+  await owner.fill("#ownName","");
+  await owner.locator("#nameSave").tap();
+  await owner.waitForSelector("#deviceName:text('OSSM 42AB')",{state:"attached"});
+  await owner.locator("#close").tap();
   // Stopped: raising works, back to no limits for the other tests
   await owner.locator("#options").tap();
   await owner.locator("#safetyOption").tap();
@@ -383,6 +459,304 @@ async function safety(browser) {
   console.log("Safety limits, stop without control and presets passed");
 }
 
+// machineView of viewer.js with the examples all projects share (docs/device-link)
+function derivation() {
+  const source = readFileSync("ossm/crates/web-telemetry/assets/viewer.js","utf8")
+    .match(/\/\/ <machine-view>\n([\s\S]*?)\/\/ <\/machine-view>/)[1];
+  const machineView = new Function(source+"; return machineView;")();
+  const {cases} = JSON.parse(readFileSync("docs/device-link/messages.json","utf8"));
+  const T = 1_000_000;
+  const link = messages => messages.reduce((l,m) => ({...l,[m.type]:m,at:{...l.at,[m.type]:T}}),{at:{}});
+  const unknown = {state:"unknown",operator:"free",you:false,fault:null,moving:false};
+  for (const {name, messages, expected} of cases) {
+    const older = !messages[0].features, l = link(messages);
+    // The examples are written for OSSM Streaming Tools; with older firmware "you" is this client
+    const own = older && expected.operator === "ost" ? {...expected,operator:"viewer"} : expected;
+    assert.deepEqual(machineView(l,T),own,name);
+    assert.deepEqual(machineView(l,T+3000),own,name+", 3 s old");
+    assert.deepEqual(machineView(l,T+3001),unknown,name+", too old");
+    assert.deepEqual(machineView(l,T-1),unknown,name+", clock set back");
+  }
+  const messages = name => cases.find(c => c.name === name).messages;
+  // Each of the two messages of older firmware can go missing
+  for (const type of ["status","state"]) {
+    const l = link(messages("older firmware: ready"));
+    l.at[type] -= 3001;
+    assert.deepEqual(machineView(l,T),unknown,type);
+  }
+  // Fresh status and state do not make up for a missing machine message
+  const l = link(messages("machine wins over status"));
+  l.at.machine -= 3001;
+  assert.deepEqual(machineView(l,T),unknown);
+  assert.deepEqual(machineView(link([messages("ready")[0],...messages("older firmware: ready").slice(1)]),T),unknown);
+  const [hello, machine] = messages("ready");
+  assert.deepEqual(machineView(link([hello,{...machine,state:"dancing"}]),T),unknown);
+  assert.deepEqual(machineView({at:{}},T),unknown);
+  console.log("Machine state and operator: "+cases.length+" shared examples passed");
+}
+
+// Connection, machine and operator apart; stale status; reconnect; older firmware
+async function deviceLink(browser) {
+  const mock = async options => (await fetch(url+"mock"+(options ? "?"+options : ""))).json();
+  const open = async (hash, size = {width:360,height:640}) => {
+    const page = await browser.newPage({viewport:size,hasTouch:true,isMobile:true});
+    page.setDefaultTimeout(6000);
+    page.errors = [];
+    page.on("pageerror", e => { page.errors.push(e); console.error(e); });
+    const bundle = process.argv[2] !== "--fixed-code" && process.argv[2];
+    if (bundle) await page.route(url, route => route.fulfill({path:resolve(bundle),contentType:"text/html"}));
+    await page.goto(url+hash);
+    return page;
+  };
+  const text = (page, id) => page.textContent("#"+id);
+  const shows = (page, id, value) => page.waitForFunction(([id,value]) =>
+    document.getElementById(id).textContent === value && document.getElementById(id).checkVisibility(),[id,value]);
+  const slide = (page, id, value) => page.locator("#"+id).evaluate((el,v)=>{
+    el.value=v; el.dispatchEvent(new Event("input"));
+  },value);
+  const shot = (page, name) => process.env.SHOTS && page.screenshot({path:resolve(process.env.SHOTS,name+".png")});
+  // Nothing clipped, and no two parts of the top bar and the graph title on top of each other
+  const fits = page => page.evaluate(() => {
+    const seen = [];
+    for (const id of ["deviceName","conn","operatorName","theme","options","state","chip","period","graphs"]) {
+      const el = document.getElementById(id);
+      if (!el.checkVisibility()) continue;
+      const b = el.getBoundingClientRect();
+      if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== "inline") return id+" is clipped";
+      if (b.left < 0 || b.right > innerWidth) return id+" is off screen";
+      for (const o of seen) if (b.left < o.b.right-.5 && o.b.left < b.right-.5 && b.top < o.b.bottom-.5 && o.b.top < b.bottom-.5) return id+" overlaps "+o.id;
+      seen.push({id,b});
+    }
+    return document.documentElement.scrollWidth <= innerWidth ? "" : "scrolls sideways";
+  });
+
+  await mock("remote=stop");
+  const owner = await open("#key="+key+"&code=234567"), watcher = await open("#key="+key);
+  // Three things apart, and which machine it is
+  await shows(owner,"conn","Connected");
+  await shows(owner,"deviceName","OSSM 42AB");
+  await shows(owner,"state","Stopped");
+  await shows(owner,"operatorName","You");
+  // The other page sees a viewer: this one said what it is
+  await shows(watcher,"operatorName","Another viewer");
+  assert.deepEqual((await mock()).filter(m => m.type === "auth").at(-1),{type:"auth",client:"viewer",take:false});
+  await owner.selectOption("#pattern",{label:"Simple Stroke"});
+  await owner.locator("#toggle").tap();
+  await shows(owner,"state","Calibrating…");
+  await shows(owner,"state","Moving");
+  // Paused only once the rod stands still
+  await owner.evaluate(() => { window.states = []; new MutationObserver(() => window.states.push(document.getElementById("state").textContent))
+    .observe(document.getElementById("state"),{childList:true}); });
+  await owner.locator("#toggle").tap();
+  await shows(owner,"state","Paused");
+  assert.deepEqual(await owner.evaluate(() => window.states),["Stopping…","Paused"]);
+  // An M5 remote takes over
+  await mock("remote=play");
+  for (const page of [owner,watcher]) { await shows(page,"state","Moving"); await shows(page,"operatorName","M5 remote"); }
+  // That page has no control any more, and can still stop
+  await owner.waitForSelector("#ctrlBtn:text('Take over')");
+  assert(await owner.isHidden("#toggle"));
+  assert(await owner.isDisabled("#depth"));
+  assert(await owner.locator("#stop").isVisible());
+  assert.equal(await fits(owner),"");
+  await shot(owner,"taken-360");
+  // Not back by itself
+  await owner.waitForTimeout(2500);
+  await shows(owner,"operatorName","M5 remote");
+  // Taking over needs a yes and no PIN; the machine pauses and waits
+  await owner.locator("#ctrlBtn").tap();
+  assert.match(await text(owner,"accessNote"),/^M5 remote is in control\. If you take over, the OSSM pauses first/);
+  assert(await owner.isHidden("#pin"));
+  assert.match(await text(owner,"accessNote"),/This browser then takes control/);
+  await shot(owner,"take-over-360");
+  const authCount = (await mock()).filter(m => m.type === "auth").length;
+  await owner.locator("#keepWatching").tap();
+  assert(await owner.isHidden("#sheet"));
+  await shows(owner,"operatorName","M5 remote");
+  await shows(owner,"state","Moving");
+  assert.equal((await mock()).filter(m => m.type === "auth").length,authCount);
+  await owner.locator("#ctrlBtn").tap();
+  await owner.locator("#accessSubmit").tap();
+  await shows(owner,"operatorName","You");
+  await shows(owner,"state","Paused");
+  assert.deepEqual((await mock()).filter(m => m.type === "auth").at(-1),{type:"auth",client:"viewer",take:true});
+  await owner.waitForTimeout(700);
+  await shows(owner,"state","Paused");
+  assert(await owner.isHidden("#sheet"));
+  // The other viewer never had control: the PIN first
+  await watcher.locator("#ctrlBtn").tap();
+  assert(await watcher.isHidden("#keepWatching"));
+  await watcher.fill("#pin","234567");
+  await watcher.locator("#accessSubmit").tap();
+  await watcher.waitForSelector("#accessSubmit:text('Take over')");
+  assert.match(await text(watcher,"accessNote"),/^Another viewer is in control/);
+  await watcher.keyboard.press("Escape");
+  await owner.locator("#toggle").tap();
+  await shows(owner,"state","Moving");
+  await owner.waitForSelector("#toggle:text('Pause')");
+  assert.equal(await fits(owner),"");
+  await shot(owner,"link-360");
+
+  // No status for a while, with the connection open and motion still coming in
+  await mock("stale=60");
+  await owner.waitForTimeout(1500);
+  assert.equal(await text(owner,"state"),"Moving");
+  for (const page of [owner,watcher]) {
+    await shows(page,"state","Status unknown");
+    await shows(page,"operatorName","Unknown");
+    assert.equal(await text(page,"conn"),"Connected");
+    assert(await page.locator("#stop").isEnabled());
+  }
+  assert.equal(await text(owner,"toggle"),"Waiting…");
+  for (const id of ["toggle","pattern","depth"]) assert(await owner.isDisabled("#"+id),id);
+  assert.equal(await fits(owner),"");
+  await shot(owner,"unknown-360");
+  // Not even when something still gets to the handlers; Stop does get through
+  let before = (await mock()).length;
+  await owner.evaluate(() => {
+    document.getElementById("toggle").onclick();
+    for (const id of ["depth","speed"]) document.getElementById(id).dispatchEvent(new Event("input"));
+    document.getElementById("pattern").dispatchEvent(new Event("change"));
+  });
+  await owner.waitForTimeout(300);
+  assert.deepEqual((await mock()).slice(before),[]);
+  await watcher.locator("#stop").tap();
+  await watcher.waitForSelector("#actionHint:text('Motor off unconfirmed')");
+  await watcher.waitForTimeout(300);
+  assert.deepEqual((await mock()).slice(before),[{type:"stop"}]);
+  assert.equal(await text(owner,"state"),"Status unknown");
+  // The first status ends it, nothing starts
+  await mock("stale=0");
+  await shows(owner,"state","Stopped");
+  assert.equal(await text(owner,"toggle"),"Start");
+  assert.deepEqual((await mock()).slice(before),[{type:"stop"}]);
+
+  await watcher.waitForFunction(() => !document.querySelector("#actionHint").textContent.includes("unconfirmed"));
+  // When the previous state still looks ready, do not let an immediate tap restart the machine.
+  await mock("stale=60");
+  await owner.locator("#stop").tap();
+  await owner.waitForSelector("#actionHint:text('Motor off unconfirmed')");
+  assert(await owner.isDisabled("#toggle"));
+  assert(await owner.isDisabled("#depth"));
+  await owner.evaluate(() => document.getElementById("toggle").onclick());
+  await mock("stale=0");
+  await owner.waitForSelector("#toggle:enabled");
+  assert.deepEqual((await mock()).slice(before),[{type:"stop"},{type:"stop"}]);
+
+  // Nothing at all arrives, though the socket stays open
+  await mock("silent=4.5");
+  await shows(owner,"conn","No response");
+  await shows(owner,"state","Status unknown");
+  await shows(owner,"conn","Connected");
+  await shows(owner,"state","Stopped");
+
+  // The connection drops while playing, with a setting on its way
+  await owner.locator("#toggle").tap();
+  await shows(owner,"state","Moving");
+  await shows(owner,"operatorName","You");
+  await slide(owner,"depth",44);
+  await owner.waitForTimeout(700);
+  before = (await mock()).length;
+  await owner.evaluate(() => {
+    const seen = window.seen = [];
+    const look = () => seen.push(["conn","state","toggle","depthVal","patternName"].map(id => document.getElementById(id).textContent)
+      .concat(document.getElementById("operator").hidden));
+    new MutationObserver(look).observe(document.getElementById("conn"),{childList:true});
+  });
+  const closed = owner.waitForFunction(() => document.getElementById("conn").textContent === "Reconnecting…");
+  const settings = owner.evaluate(async () => {
+    // Set right up to the moment the page notices
+    while (document.getElementById("conn").textContent === "Connected") {
+      window.last = Math.random() * 100 | 0;
+      const el = document.getElementById("stroke");
+      el.value = window.last; el.dispatchEvent(new Event("input"));
+      await new Promise(done => setTimeout(done,5));
+    }
+  });
+  await mock("drop=1");
+  await closed; await settings;
+  await shows(owner,"state","Status unknown");
+  assert.equal(await text(owner,"depthVal"),"–");
+  assert.equal(await text(owner,"patternName"),"–");
+  assert(await owner.isHidden("#operator"));
+  assert(await owner.isHidden("#toggle"));
+  assert.equal(await fits(owner),"");
+  await shot(owner,"reconnecting-360");
+  const dropped = (await mock()).length;
+  await shows(owner,"conn","Connected");
+  await owner.waitForSelector("#toggle:text('Resume')");
+  await shows(owner,"state","Paused");
+  await owner.waitForTimeout(1500);
+  // Control comes back, nothing else is sent: the machine still waits
+  assert.deepEqual((await mock()).slice(dropped),[{type:"auth",client:"viewer",take:false}]);
+  assert((await mock()).slice(before,dropped).every(m => m.type === "set"));
+  assert.equal(await text(owner,"state"),"Paused");
+  assert.match(await text(owner,"depthVal"),/^\d+ mm · 44%$/);
+
+  // A drop during the guide's test strokes: closes it, without setting back what was before
+  await owner.locator("#options").tap();
+  await owner.locator("#tuningOption").tap();
+  await owner.locator("#wizStart").tap();
+  await owner.locator("#wizNext").tap();
+  await owner.locator("#wizToggle").tap();
+  await owner.waitForSelector("#wizToggle:text('Pause')");
+  before = (await mock()).length;
+  await mock("drop=1");
+  await shows(owner,"conn","Reconnecting…");
+  assert(await owner.isHidden("#sheet"));
+  await shows(owner,"conn","Connected");
+  await shows(owner,"state","Paused");
+  await owner.waitForTimeout(500);
+  assert.deepEqual((await mock()).slice(before),[{type:"auth",client:"viewer",take:false}]);
+
+  // Faults: a failed calibration may be tried again, the others not
+  await mock("fault=homing_failed");
+  await shows(owner,"state","Calibration failed");
+  assert(await owner.isEnabled("#toggle"));
+  await mock("fault=tracking");
+  await owner.waitForSelector("#state:text('Tracking fault')");
+  await owner.waitForSelector("#toggle:disabled");
+  assert(await owner.locator("#stop").isVisible());
+  await mock("fault=none");
+  await shows(owner,"state","Stopped");
+
+  // Older firmware: the same from status and state
+  await mock("old=1&drop=1");
+  await shows(owner,"deviceName","OSSM");
+  await shows(owner,"operatorName","You");
+  await shows(watcher,"operatorName","Another app");
+  await shows(owner,"state","Stopped");
+  await owner.locator("#toggle").tap();
+  await shows(owner,"state","Moving");
+  await mock("stale=3.6");
+  await shows(owner,"state","Status unknown");
+  await shows(owner,"state","Moving");
+  await owner.locator("#stop").tap();
+  await shows(watcher,"state","Stopped");
+  await mock("old=0&drop=1");
+  await shows(owner,"deviceName","OSSM 42AB");
+
+  // The longest words, with a Torque phase, also on a smaller phone and on a desktop
+  await owner.waitForSelector("#toggle:enabled");
+  await owner.locator("#torqueSeg [data-v=on]").tap();
+  await mock("remote=play&as=ost");
+  await shows(owner,"operatorName","OSSM Streaming Tools");
+  for (const [width,height] of [[320,568],[360,640],[1280,800]]) {
+    await owner.setViewportSize({width,height});
+    await owner.evaluate(() => { document.getElementById("conn").textContent = "Reconnecting…"; });
+    await owner.waitForSelector("#chip:visible");
+    assert.equal(await fits(owner),"",width+" px");
+    await shot(owner,"longest-"+width);
+  }
+  // OST let go: control needs neither a question nor the PIN
+  await mock("remote=stop"); await mock("remote=gone");
+  await owner.locator("#ctrlBtn").tap();
+  await shows(owner,"operatorName","You");
+  await owner.locator("#torqueSeg [data-v=off]").tap();
+  for (const page of [owner,watcher]) { assert.deepEqual(page.errors,[]); await page.close(); }
+  console.log("Device link: operator, stale status, reconnect, faults and older firmware passed");
+}
+
 async function setup(browser) {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
@@ -426,6 +800,7 @@ async function setup(browser) {
 }
 (async () => {
   const fixed = process.argv.includes("--fixed-code");
+  derivation();
   const mock = spawn("python3",["-u","scripts/telemetry-mock.py","--port","18796","--key",key,...(fixed?["--fixed-code"]:[])],
     {stdio:["ignore","pipe","inherit"]});
   let browser;
@@ -435,6 +810,7 @@ async function setup(browser) {
     await live(browser, fixed);
     if (!fixed) await desktop(browser);
     if (!fixed) await safety(browser);
+    if (!fixed) await deviceLink(browser);
     if (!fixed) await setup(browser);
   } finally { mock.kill(); await browser?.close(); }
 })().catch(err=>{console.error(err); process.exitCode=1;});

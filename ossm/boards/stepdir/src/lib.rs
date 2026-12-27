@@ -100,6 +100,9 @@ impl<M: StepDir, C: CurrentSensor, D: DelayNs> StepDirBoard<M, C, D> {
                 .map_err(BoardError::Motor)?;
 
             self.delay.delay_ms(self.homing.poll_delay_ms).await;
+            if ossm::homing::stop_requested() {
+                return Ok(position);
+            }
 
             let reading = self
                 .current_sensor

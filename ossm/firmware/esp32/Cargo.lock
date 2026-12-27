@@ -63,6 +63,7 @@ name = "ble-remote"
 version = "0.1.0"
 dependencies = [
  "bt-hci",
+ "crc",
  "embassy-executor",
  "embassy-futures",
  "embassy-sync 0.7.2",
@@ -852,7 +853,26 @@ dependencies = [
 
 [[package]]
 name = "esp32"
-version = "0.1.0"
+version = "0.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b76170a463d18f888a1ad258031901036fd827a9ef126733053ba5f8739fb0c8"
+dependencies = [
+ "critical-section",
+ "vcell",
+]
+
+[[package]]
+name = "esp32"
+version = "0.40.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5726e07689249d1a2cb7c492077bc424837fb68a64f7eb5d46569325352e9428"
+dependencies = [
+ "vcell",
+]
+
+[[package]]
+name = "esp32"
+version = "2.7.7"
 dependencies = [
  "ble-remote",
  "critical-section",
@@ -875,25 +895,6 @@ dependencies = [
  "portable-atomic",
  "static_cell",
  "status-indicator",
-]
-
-[[package]]
-name = "esp32"
-version = "0.39.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b76170a463d18f888a1ad258031901036fd827a9ef126733053ba5f8739fb0c8"
-dependencies = [
- "critical-section",
- "vcell",
-]
-
-[[package]]
-name = "esp32"
-version = "0.40.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5726e07689249d1a2cb7c492077bc424837fb68a64f7eb5d46569325352e9428"
-dependencies = [
- "vcell",
 ]
 
 [[package]]
@@ -1330,6 +1331,7 @@ dependencies = [
  "embedded-io 0.6.1",
  "esp-hal",
  "esp-hal-smartled",
+ "log",
  "m57aim-motor",
  "nb 1.1.0",
  "ossm-core",

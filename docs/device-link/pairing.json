@@ -1,0 +1,46 @@
+{
+ "about": "Pairing an app (docs/device-link.md), made with other code than that of the OSSM or the app. Private keys are only here: never on the air. Bytes are base64.",
+ "device": "24587c7c42ab",
+ "app": "1122334455667788",
+ "name": "OST on laptop",
+ "appPrivate": "2VWW9r1Yne/Zw8wu/iXd0GMtnQ9WR+Sez5+ddp9Otm8=",
+ "appKey": "hiXbvql0Yt3ZD+DKC8GXi7PHgSZFNJzDY4fK37HUI3KCIYCQQ9TMi6rzAgPDyGbPCRqpmLAV26tm5E7p0AW+gQ==",
+ "ossmPrivate": "baV7i2yiW6sBnMpVaf6PMBUk+GE57Gm18wtFTn8/4IE=",
+ "ossmKey": "OF+muz7Bzk04nxvFU77Ge/wMF/mpFw9xe3cTV2KtltUKsz0ONJ3UiQzAr0xervEhsejbACuStXLBgA/+dbpLsQ==",
+ "appNonce": "AAECAwQFBgcICQoLDA0ODw==",
+ "ossmNonce": "ZGVmZ2hpamtsbW5vcHFycw==",
+ "transcript": "gjAcsdnnxdTAmMWRJmw6BYUHtmxTxLpPTavJ2ScWdxQ=",
+ "commit": "MiS4xT7Rmgiya3uCt9eXC1GMG8ZYYoA8HT5PiniUlqc=",
+ "code": 656842,
+ "key": "S7DJjyMAhmaF/Owq8+6DQjnRtBQ+ol6jkC04biGkEE0=",
+ "messages": [
+  {
+   "type": "pair",
+   "app": "1122334455667788",
+   "name": "OST on laptop",
+   "key": "hiXbvql0Yt3ZD+DKC8GXi7PHgSZFNJzDY4fK37HUI3KCIYCQQ9TMi6rzAgPDyGbPCRqpmLAV26tm5E7p0AW+gQ=="
+  },
+  {
+   "type": "pair",
+   "state": "started",
+   "id": "24587c7c42ab",
+   "name": "OSSM 42AB",
+   "key": "OF+muz7Bzk04nxvFU77Ge/wMF/mpFw9xe3cTV2KtltUKsz0ONJ3UiQzAr0xervEhsejbACuStXLBgA/+dbpLsQ==",
+   "commit": "MiS4xT7Rmgiya3uCt9eXC1GMG8ZYYoA8HT5PiniUlqc="
+  },
+  {
+   "type": "pair",
+   "nonce": "AAECAwQFBgcICQoLDA0ODw=="
+  },
+  {
+   "type": "pair",
+   "state": "waiting",
+   "nonce": "ZGVmZ2hpamtsbW5vcHFycw==",
+   "seconds": 60
+  },
+  {
+   "type": "pair",
+   "state": "allowed"
+  }
+ ]
+}

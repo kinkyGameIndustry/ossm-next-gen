@@ -7,6 +7,7 @@ mod build_info;
 pub use build_info::BuildMeta;
 mod command;
 pub mod fault;
+mod follow;
 pub mod homing;
 mod limits;
 pub mod logging;
@@ -22,6 +23,7 @@ mod sender;
 mod state;
 pub mod tracking;
 pub mod transport;
+pub mod tuning;
 
 pub use board::Board;
 pub use command::{Cancelled, MotionCommand, StateCommand, StateResponse};
